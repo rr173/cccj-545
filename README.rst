@@ -125,6 +125,56 @@ The same operation is available on the command line:
 Use ``bincopy uf2-validate file.uf2 --family-id 0x12345678`` to stream and
 inspect UF2 blocks without creating a plan.
 
+ELF load plans
+--------------
+
+For a field bootloader, ``create_elf_load_plan()`` validates all ``PT_LOAD``
+program headers, file ranges, virtual/memory ranges, the entry point and the
+caller-supplied allowed address range.  It streams the ELF file and writes a
+standard Intel HEX file containing only the bytes present in each
+``p_filesz`` interval.  The part of a segment from ``p_vaddr + p_filesz`` to
+``p_vaddr + p_memsz`` is represented as a JSON zero-fill range and is never
+expanded into HEX records, so multi-GiB sparse address spans remain cheap.
+
+.. code-block:: python
+
+    import bincopy
+
+    plan = bincopy.create_elf_load_plan(
+        elf_path="supplier-firmware.elf",
+        allowed_range=(0x00000000, 0x200000000),  # [start, end)
+        output_directory="elf-delivery",
+    )
+
+    print(plan.entry_address)
+    print(plan.json_path)
+    print(plan.hex_path)
+    for segment in plan.segments:
+        print(segment["segment_index"],
+              hex(segment["vaddr"]),
+              hex(segment["memsz"]),
+              segment["permissions"])
+    print(plan.zero_ranges)
+
+The manifest (default ``elf_load_plan.json``) contains the entry address,
+per-PT_LOAD file and memory ranges, raw flags and ``rwx`` permissions,
+file-backed write ranges, zero-fill ranges, merged adjacent/consistent
+regions and ordered loader operations.  Overlapping segments are merged only
+when their effective bytes and load flags are identical; a conflict raises
+``bincopy.ELFValidationError`` and names both segment numbers and the first
+conflicting address.  Truncated headers/tables, EOF-crossing file ranges,
+``p_filesz > p_memsz``, an entry outside an executable load range or an
+out-of-range memory interval raise an ``bincopy.ELFError`` subclass with the
+file and header/segment/offset or address.  No output directory is created or
+left partially populated after a rejected request, and the same process can
+immediately generate another plan.
+
+The same operation is available on the command line:
+
+.. code-block:: text
+
+   $ bincopy elf-plan supplier-firmware.elf 0x0:0x200000000 elf-delivery
+
 Command line tool
 -----------------
 

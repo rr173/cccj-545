@@ -1135,6 +1135,1199 @@ plan_uf2_update = create_uf2_flash_plan
 uf2_plan = create_uf2_flash_plan
 
 
+# ---------------------------------------------------------------------------
+# ELF load-plan generation
+# ---------------------------------------------------------------------------
+
+ELF_MAGIC = b'\x7fELF'
+ELF_CLASS32 = 1
+ELF_CLASS64 = 2
+ELF_DATA_LITTLE = 1
+ELF_DATA_BIG = 2
+
+ELF_PT_LOAD = 1
+ELF_PF_X = 0x1
+ELF_PF_W = 0x2
+ELF_PF_R = 0x4
+
+ELF32_HEADER_SIZE = 52
+ELF64_HEADER_SIZE = 64
+ELF32_PHDR_SIZE = 32
+ELF64_PHDR_SIZE = 56
+
+ELF_ADDRESS_SPACE_SIZE_32 = 1 << 32
+ELF_ADDRESS_SPACE_SIZE_64 = 1 << 64
+ELF_IO_CHUNK_SIZE = 1 << 20
+ELF_HEX_DEFAULT_RECORD_BYTES = 128
+
+
+class ELFError(Error):
+    """Base class for ELF load-plan errors."""
+
+
+class ELFPlanError(ELFError):
+    """A stable ELF load plan cannot be created."""
+
+
+class ELFFormatError(ELFPlanError):
+    """An ELF file is truncated or has an invalid binary structure."""
+
+
+class ELFValidationError(ELFPlanError):
+    """An ELF does not satisfy the loader/address-range contract."""
+
+
+ELFLoadPlanError = ELFPlanError
+ELFParseError = ELFFormatError
+ELFDecodeError = ELFFormatError
+
+
+class ELFLoadPlan(namedtuple(
+        'ELFLoadPlanBase',
+        [
+            'output_directory',
+            'json_path',
+            'hex_path',
+            'elf_file',
+            'allowed_ranges',
+            'entry_address',
+            'entry_segment_index',
+            'segments',
+            'write_ranges',
+            'zero_ranges',
+            'regions',
+            'manifest',
+        ])):
+    """Result of :func:`create_elf_load_plan`.
+
+    The object supports attribute access, mapping access and ``to_dict()``.
+    """
+
+    __slots__ = ()
+
+    @property
+    def json_file(self):
+        return self.json_path
+
+    @property
+    def hex_file(self):
+        return self.hex_path
+
+    @property
+    def json(self):
+        return self.json_path
+
+    @property
+    def hex(self):
+        return self.hex_path
+
+    @property
+    def output_dir(self):
+        return self.output_directory
+
+    @property
+    def entry(self):
+        return self.entry_address
+
+    def to_dict(self):
+        result = dict(self.manifest)
+        result.update({
+            'output_directory': self.output_directory,
+            'json_path': self.json_path,
+            'hex_path': self.hex_path,
+            'elf_file': self.elf_file,
+            'allowed_ranges': [list(item) for item in self.allowed_ranges],
+            'entry_address': self.entry_address,
+            'entry_segment_index': self.entry_segment_index,
+            'segments': list(self.segments),
+            'write_ranges': list(self.write_ranges),
+            'zero_ranges': list(self.zero_ranges),
+            'regions': list(self.regions),
+        })
+        return result
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            try:
+                return getattr(self, key)
+            except AttributeError:
+                if key in self.manifest:
+                    return self.manifest[key]
+                raise KeyError(key)
+        return super().__getitem__(key)
+
+
+ElfLoadSegment = namedtuple(
+    'ElfLoadSegment',
+    [
+        'ph_index',
+        'load_index',
+        'ph_offset',
+        'flags',
+        'offset',
+        'vaddr',
+        'paddr',
+        'filesz',
+        'memsz',
+        'align',
+    ])
+
+
+def _elf_parse_address(value, description='address'):
+    if isinstance(value, bool):
+        raise ELFPlanError(f'invalid {description}: {value!r}')
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip(), 0)
+        except ValueError:
+            raise ELFPlanError(f'invalid {description}: {value!r}') from None
+    raise ELFPlanError(f'invalid {description}: {value!r}')
+
+
+def parse_elf_allowed_ranges(allowed_range):
+    """Normalize one ELF allowed range or a sequence of half-open ranges.
+
+    Range pairs are ``[start, end_exclusive)``.  Unlike the UF2 flash
+    planner, ELF virtual addresses are not required to be 4 KiB aligned and
+    64-bit addresses are accepted.
+    """
+
+    if allowed_range is None:
+        raise ELFPlanError('an allowed load address range is required')
+
+    raw_ranges = []
+
+    if isinstance(allowed_range, str):
+        text = allowed_range.strip()
+        parts = re.split(r'\s*(?::|\.\.|\-)\s*', text, maxsplit=1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ELFPlanError(
+                f"invalid allowed range {allowed_range!r}; expected 'START:END'")
+        raw_ranges.append((parts[0], parts[1]))
+    elif isinstance(allowed_range, dict):
+        if 'ranges' in allowed_range:
+            return parse_elf_allowed_ranges(allowed_range['ranges'])
+        if 'allowed_ranges' in allowed_range:
+            return parse_elf_allowed_ranges(allowed_range['allowed_ranges'])
+        start = allowed_range.get('start', allowed_range.get('minimum'))
+        end = allowed_range.get('end', allowed_range.get('maximum'))
+        raw_ranges.append((start, end))
+    elif isinstance(allowed_range, range):
+        raw_ranges.append((allowed_range.start, allowed_range.stop))
+    elif isinstance(allowed_range, (tuple, list)):
+        if (len(allowed_range) == 2
+                and isinstance(allowed_range[0], (int, str))
+                and isinstance(allowed_range[1], (int, str))):
+            raw_ranges.append((allowed_range[0], allowed_range[1]))
+        else:
+            for item in allowed_range:
+                if isinstance(item, dict):
+                    parsed = parse_elf_allowed_ranges(item)
+                    raw_ranges.extend(parsed)
+                elif isinstance(item, (tuple, list)) and len(item) == 2:
+                    raw_ranges.append((item[0], item[1]))
+                else:
+                    raise ELFPlanError(
+                        f'invalid allowed range entry {item!r}')
+    else:
+        raise ELFPlanError(
+            f'unsupported allowed range type '
+            f'{type(allowed_range).__name__}')
+
+    normalized = []
+    for start_value, end_value in raw_ranges:
+        start = _elf_parse_address(start_value, 'range start')
+        end = _elf_parse_address(end_value, 'range end')
+        if not (0 <= start < end <= ELF_ADDRESS_SPACE_SIZE_64):
+            raise ELFPlanError(
+                f'allowed range 0x{start:x}..0x{end:x} is outside the '
+                '64-bit byte address space or is empty')
+        normalized.append((start, end))
+
+    if not normalized:
+        raise ELFPlanError('at least one allowed load address range is required')
+
+    return tuple(sorted(normalized))
+
+
+def _elf_ranges_contain(ranges, start, end):
+    return any(range_start <= start and end <= range_end
+               for range_start, range_end in ranges)
+
+
+def _elf_permission_string(flags):
+    return (
+        ('r' if flags & ELF_PF_R else '-')
+        + ('w' if flags & ELF_PF_W else '-')
+        + ('x' if flags & ELF_PF_X else '-')
+    )
+
+
+def _elf_pread_exact(fd, path, file_size, offset, size, description):
+    try:
+        data = os.pread(fd, size, offset)
+    except OSError as exc:
+        raise ELFFormatError(
+            f'{path}: {description} read failed at file offset '
+            f'0x{offset:x}: {exc}') from exc
+
+    if len(data) != size:
+        raise ELFFormatError(
+            f'{path}: truncated {description} at file offset 0x{offset:x}: '
+            f'needed {size} byte(s), found {len(data)}; file size is '
+            f'0x{file_size:x}')
+    return data
+
+
+def _parse_elf_header_and_segments(fd, path, file_size):
+    ident = _elf_pread_exact(
+        fd, path, file_size, 0, 16, 'ELF identification header')
+
+    if ident[:4] != ELF_MAGIC:
+        raise ELFFormatError(
+            f'{path}: invalid ELF magic {ident[:4].hex()} at file offset '
+            '0x0; expected 7f454c46')
+
+    elf_class = ident[4]
+    data_encoding = ident[5]
+
+    if elf_class not in (ELF_CLASS32, ELF_CLASS64):
+        raise ELFFormatError(
+            f'{path}: unsupported ELF class EI_CLASS={elf_class} at '
+            'header offset 0x4; expected 1 (ELF32) or 2 (ELF64)')
+
+    if data_encoding == ELF_DATA_LITTLE:
+        endian = '<'
+    elif data_encoding == ELF_DATA_BIG:
+        endian = '>'
+    else:
+        raise ELFFormatError(
+            f'{path}: unsupported ELF data encoding EI_DATA={data_encoding} '
+            'at header offset 0x5; expected 1 (little-endian) or '
+            '2 (big-endian)')
+
+    if elf_class == ELF_CLASS32:
+        header_size = ELF32_HEADER_SIZE
+        phdr_size = ELF32_PHDR_SIZE
+        header_format = endian + 'HHIIIIIHHHHHH'
+        phdr_format = endian + 'IIIIIIII'
+        ehsize_offset = 40
+        phentsize_offset = 42
+    else:
+        header_size = ELF64_HEADER_SIZE
+        phdr_size = ELF64_PHDR_SIZE
+        header_format = endian + 'HHIQQQIHHHHHH'
+        phdr_format = endian + 'IIQQQQQQ'
+        ehsize_offset = 52
+        phentsize_offset = 54
+
+    header = _elf_pread_exact(
+        fd, path, file_size, 0, header_size, 'ELF header')
+    header_fields = header[16:]
+
+    try:
+        if elf_class == ELF_CLASS32:
+            (e_type, e_machine, e_version, e_entry, e_phoff, e_shoff,
+             e_flags, e_ehsize, e_phentsize, e_phnum, e_shentsize,
+             e_shnum, e_shstrndx) = struct.unpack(
+                header_format, header_fields)
+        else:
+            (e_type, e_machine, e_version, e_entry, e_phoff, e_shoff,
+             e_flags, e_ehsize, e_phentsize, e_phnum, e_shentsize,
+             e_shnum, e_shstrndx) = struct.unpack(
+                header_format, header_fields)
+    except struct.error as exc:
+        raise ELFFormatError(
+            f'{path}: malformed ELF header at file offset 0x0: {exc}') from exc
+
+    if e_version != 1:
+        raise ELFFormatError(
+            f'{path}: unsupported ELF header version e_version={e_version} '
+            'at header offset 0x14; expected 1')
+
+    if e_ehsize < header_size:
+        raise ELFFormatError(
+            f'{path}: invalid e_ehsize={e_ehsize} at header offset '
+            f'0x{ehsize_offset:x}; expected at least {header_size}')
+
+    if e_phentsize < phdr_size:
+        raise ELFFormatError(
+            f'{path}: invalid e_phentsize={e_phentsize} at header offset '
+            f'0x{phentsize_offset:x}; expected at least {phdr_size}')
+
+    ph_table_end = e_phoff + e_phnum * e_phentsize
+    if e_phoff > file_size or ph_table_end > file_size:
+        raise ELFFormatError(
+            f'{path}: truncated program header table: e_phoff=0x{e_phoff:x}, '
+            f'e_phnum={e_phnum}, e_phentsize={e_phentsize}, table end='
+            f'0x{ph_table_end:x}, file size=0x{file_size:x}')
+
+    info = {
+        'class': elf_class,
+        'endian': 'little' if data_encoding == ELF_DATA_LITTLE else 'big',
+        'type': e_type,
+        'machine': e_machine,
+        'entry': e_entry,
+        'phoff': e_phoff,
+        'phnum': e_phnum,
+        'phentsize': e_phentsize,
+    }
+    segments = []
+
+    for ph_index in range(e_phnum):
+        ph_offset = e_phoff + ph_index * e_phentsize
+        raw_phdr = _elf_pread_exact(
+            fd, path, file_size, ph_offset, phdr_size,
+            f'program header #{ph_index}')
+
+        try:
+            if elf_class == ELF_CLASS32:
+                (p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz,
+                 p_flags, p_align) = struct.unpack(phdr_format, raw_phdr)
+            else:
+                (p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz,
+                 p_memsz, p_align) = struct.unpack(phdr_format, raw_phdr)
+        except struct.error as exc:
+            raise ELFFormatError(
+                f'{path}: malformed program header #{ph_index} at file '
+                f'offset 0x{ph_offset:x}: {exc}') from exc
+
+        if p_type != ELF_PT_LOAD:
+            continue
+
+        load_index = len(segments)
+        file_end = p_offset + p_filesz
+        memory_end = p_vaddr + p_memsz
+
+        if p_filesz > p_memsz:
+            raise ELFValidationError(
+                f'{path}: PT_LOAD segment #{load_index} (program header '
+                f'#{ph_index} at file offset 0x{ph_offset:x}) has illegal '
+                f'sizes: p_filesz=0x{p_filesz:x} ({p_filesz}) is greater '
+                f'than p_memsz=0x{p_memsz:x} ({p_memsz}); first memory '
+                f'address 0x{p_vaddr:x}')
+
+        if (file_end > ELF_ADDRESS_SPACE_SIZE_64
+                or memory_end > ELF_ADDRESS_SPACE_SIZE_64):
+            raise ELFValidationError(
+                f'{path}: PT_LOAD segment #{load_index} (program header '
+                f'#{ph_index} at file offset 0x{ph_offset:x}) exceeds the '
+                f'64-bit address space: file range 0x{p_offset:x}..'
+                f'0x{file_end:x}, memory range 0x{p_vaddr:x}..'
+                f'0x{memory_end:x}')
+
+        if file_end > file_size:
+            raise ELFFormatError(
+                f'{path}: PT_LOAD segment #{load_index} (program header '
+                f'#{ph_index} at file offset 0x{ph_offset:x}) file range '
+                f'0x{p_offset:x}..0x{file_end:x} extends beyond EOF '
+                f'(file size 0x{file_size:x}); p_offset=0x{p_offset:x}, '
+                f'p_filesz=0x{p_filesz:x}')
+
+        if p_align not in (0, 1):
+            if p_align & (p_align - 1):
+                raise ELFValidationError(
+                    f'{path}: PT_LOAD segment #{load_index} (program header '
+                    f'#{ph_index} at file offset 0x{ph_offset:x}) has invalid '
+                    f'p_align=0x{p_align:x}; alignment must be a power of '
+                    f'two')
+            if (p_offset % p_align) != (p_vaddr % p_align):
+                raise ELFValidationError(
+                    f'{path}: PT_LOAD segment #{load_index} (program header '
+                    f'#{ph_index} at file offset 0x{ph_offset:x}) violates '
+                    f'p_align=0x{p_align:x}: p_offset=0x{p_offset:x} and '
+                    f'p_vaddr=0x{p_vaddr:x} have different congruences')
+
+        segments.append(ElfLoadSegment(
+            ph_index=ph_index,
+            load_index=load_index,
+            ph_offset=ph_offset,
+            flags=p_flags,
+            offset=p_offset,
+            vaddr=p_vaddr,
+            paddr=p_paddr,
+            filesz=p_filesz,
+            memsz=p_memsz,
+            align=p_align,
+        ))
+
+    if not segments:
+        raise ELFValidationError(
+            f'{path}: no PT_LOAD program headers found in program header '
+            f'table at offset 0x{e_phoff:x}')
+
+    return info, segments
+
+
+def _elf_segment_effective_bytes(fd, segment, address, size):
+    """Return the effective initialized/zero bytes for one segment window.
+
+    Bytes below ``p_vaddr + p_filesz`` come from the ELF file.  The remainder
+    of ``p_memsz`` is the startup zero-fill tail and is synthesized without
+    materializing the whole BSS range.
+    """
+
+    result = bytearray(size)
+    data_end = segment.vaddr + segment.filesz
+    file_start = max(address, segment.vaddr)
+    file_end = min(address + size, data_end)
+
+    if file_end > file_start:
+        source_offset = segment.offset + (file_start - segment.vaddr)
+        chunk = os.pread(fd, file_end - file_start, source_offset)
+        if len(chunk) != file_end - file_start:
+            raise ELFFormatError(
+                f'ELF segment #{segment.load_index} file read at offset '
+                f'0x{source_offset:x} was truncated')
+        destination_start = file_start - address
+        result[destination_start:
+               destination_start + len(chunk)] = chunk
+
+    return bytes(result)
+
+
+def _elf_conflict_error(path, first, second, address, reason,
+                        byte_a=None, byte_b=None):
+    location_a = (
+        f"PT_LOAD segment #{first.load_index} (program header "
+        f"#{first.ph_index} at file offset 0x{first.ph_offset:x})")
+    location_b = (
+        f"PT_LOAD segment #{second.load_index} (program header "
+        f"#{second.ph_index} at file offset 0x{second.ph_offset:x})")
+    message = (
+        f'{path}: unsafe overlap between {location_a} and {location_b}; '
+        f'first conflicting address 0x{address:x}: {reason}')
+    if byte_a is not None and byte_b is not None:
+        message += f' (segment #{first.load_index} provides 0x{byte_a:02x}, ' \
+                   f'segment #{second.load_index} provides 0x{byte_b:02x})'
+    return ELFValidationError(message)
+
+
+def _validate_elf_overlaps(path, fd, segments):
+    """Validate every overlapping PT_LOAD intersection.
+
+    Overlapping addresses may be merged only when both the effective bytes
+    and the raw load flags/permissions are identical.  Comparison is streamed
+    in fixed-size windows so multi-GiB sparse address spans stay small.
+    """
+
+    for left_position, left in enumerate(segments):
+        left_end = left.vaddr + left.memsz
+
+        for right in segments[left_position + 1:]:
+            right_end = right.vaddr + right.memsz
+            overlap_start = max(left.vaddr, right.vaddr)
+            overlap_end = min(left_end, right_end)
+
+            if overlap_start >= overlap_end:
+                continue
+
+            if left.flags != right.flags:
+                raise _elf_conflict_error(
+                    path, left, right, overlap_start,
+                    f'load attributes differ: flags 0x{left.flags:x} '
+                    f'({_elf_permission_string(left.flags)}) versus '
+                    f'flags 0x{right.flags:x} '
+                    f'({_elf_permission_string(right.flags)})')
+
+            position = overlap_start
+            while position < overlap_end:
+                chunk_size = min(ELF_IO_CHUNK_SIZE, overlap_end - position)
+                left_bytes = _elf_segment_effective_bytes(
+                    fd, left, position, chunk_size)
+                right_bytes = _elf_segment_effective_bytes(
+                    fd, right, position, chunk_size)
+
+                if left_bytes == right_bytes:
+                    position += chunk_size
+                    continue
+
+                mismatch = 0
+                while (mismatch < chunk_size
+                       and left_bytes[mismatch] == right_bytes[mismatch]):
+                    mismatch += 1
+
+                address = position + mismatch
+                raise _elf_conflict_error(
+                    path, left, right, address,
+                    'overlapping effective bytes differ',
+                    left_bytes[mismatch], right_bytes[mismatch])
+
+                position += chunk_size
+
+
+def _elf_segment_manifest(segment, path):
+    data_start = segment.vaddr
+    data_end = segment.vaddr + segment.filesz
+    memory_end = segment.vaddr + segment.memsz
+    zero_start = data_end
+    zero_end = memory_end
+
+    item = {
+        'segment_index': segment.load_index,
+        'index': segment.load_index,
+        'program_header_index': segment.ph_index,
+        'ph_index': segment.ph_index,
+        'program_header_offset': segment.ph_offset,
+        'ph_offset': segment.ph_offset,
+        'type': 'PT_LOAD',
+        'type_value': ELF_PT_LOAD,
+        'flags': segment.flags,
+        'load_flags': segment.flags,
+        'permissions': _elf_permission_string(segment.flags),
+        'readable': bool(segment.flags & ELF_PF_R),
+        'writable': bool(segment.flags & ELF_PF_W),
+        'executable': bool(segment.flags & ELF_PF_X),
+        'file_offset': segment.offset,
+        'offset': segment.offset,
+        'p_offset': segment.offset,
+        'virtual_address': segment.vaddr,
+        'vaddr': segment.vaddr,
+        'address': segment.vaddr,
+        'p_vaddr': segment.vaddr,
+        'physical_address': segment.paddr,
+        'paddr': segment.paddr,
+        'file_size': segment.filesz,
+        'filesz': segment.filesz,
+        'p_filesz': segment.filesz,
+        'memory_size': segment.memsz,
+        'memsz': segment.memsz,
+        'p_memsz': segment.memsz,
+        'alignment': segment.align,
+        'p_align': segment.align,
+        'file_range': [segment.offset, segment.offset + segment.filesz],
+        'file_end': segment.offset + segment.filesz,
+        'memory_range': [segment.vaddr, memory_end],
+        'address_range': [segment.vaddr, memory_end],
+        'range': [segment.vaddr, memory_end],
+        'data_range': [data_start, data_end],
+        'file_data_range': [data_start, data_end],
+        'zero_range': ([zero_start, zero_end]
+                       if zero_end > zero_start else None),
+        'bss_range': ([zero_start, zero_end]
+                      if zero_end > zero_start else None),
+        'zero_start': zero_start if zero_end > zero_start else None,
+        'zero_end': zero_end if zero_end > zero_start else None,
+        'zero_size': segment.memsz - segment.filesz,
+        'bss_size': segment.memsz - segment.filesz,
+        'elf_file': path,
+    }
+    return item
+
+
+def _build_merged_regions(segments, path):
+    """Coalesce touching/overlapping segments with identical flags.
+
+    Overlapping segments have already passed byte/attribute comparison.
+    Adjacent segments with different permissions remain separate because a
+    loader must apply distinct protection to each PT_LOAD.
+    """
+
+    ordered = sorted(segments, key=lambda item: (item.vaddr,
+                                                item.vaddr + item.memsz,
+                                                item.load_index))
+    regions = []
+
+    for segment in ordered:
+        start = segment.vaddr
+        end = segment.vaddr + segment.memsz
+
+        if (regions
+                and start <= regions[-1]['end']
+                and regions[-1]['flags'] == segment.flags):
+            region = regions[-1]
+            region['end'] = max(region['end'], end)
+            region['size'] = region['end'] - region['start']
+            region['segment_indices'].append(segment.load_index)
+            region['program_header_indices'].append(segment.ph_index)
+            region['segments'].append(_elf_segment_manifest(segment, path))
+            if segment.filesz:
+                region['write_ranges'].append({
+                    'segment_index': segment.load_index,
+                    'start': segment.vaddr,
+                    'end': segment.vaddr + segment.filesz,
+                    'size': segment.filesz,
+                    'file_offset': segment.offset,
+                })
+            if segment.memsz > segment.filesz:
+                region['zero_ranges'].append({
+                    'segment_index': segment.load_index,
+                    'start': segment.vaddr + segment.filesz,
+                    'end': segment.vaddr + segment.memsz,
+                    'size': segment.memsz - segment.filesz,
+                })
+        else:
+            region = {
+                'start': start,
+                'end': end,
+                'size': end - start,
+                'flags': segment.flags,
+                'permissions': _elf_permission_string(segment.flags),
+                'readable': bool(segment.flags & ELF_PF_R),
+                'writable': bool(segment.flags & ELF_PF_W),
+                'executable': bool(segment.flags & ELF_PF_X),
+                'segment_indices': [segment.load_index],
+                'program_header_indices': [segment.ph_index],
+                'segments': [_elf_segment_manifest(segment, path)],
+                'write_ranges': [],
+                'zero_ranges': [],
+            }
+            if segment.filesz:
+                region['write_ranges'].append({
+                    'segment_index': segment.load_index,
+                    'start': segment.vaddr,
+                    'end': segment.vaddr + segment.filesz,
+                    'size': segment.filesz,
+                    'file_offset': segment.offset,
+                })
+            if segment.memsz > segment.filesz:
+                region['zero_ranges'].append({
+                    'segment_index': segment.load_index,
+                    'start': segment.vaddr + segment.filesz,
+                    'end': segment.vaddr + segment.memsz,
+                    'size': segment.memsz - segment.filesz,
+                })
+            regions.append(region)
+
+    for region in regions:
+        region['address_range'] = [region['start'], region['end']]
+        region['write_range_list'] = [
+            [item['start'], item['end']] for item in region['write_ranges']
+        ]
+        region['zero_range_list'] = [
+            [item['start'], item['end']] for item in region['zero_ranges']
+        ]
+
+    return regions
+
+
+class _ELFIntelHexWriter:
+    """Stream checksummed Intel HEX records without an address-space image.
+
+    Addresses at or below 32 bits use the standard type-4 Extended Linear
+    Address record with its conventional two-byte upper address.  If a
+    file-backed extent is above 4 GiB, the same type-4 record carries the
+    minimal big-endian upper base needed by a streaming parser; the JSON
+    manifest records ``intel_hex_address_width: 64`` for that delivery.
+    BSS/zero tails are never written as data records.
+    """
+
+    def __init__(self, filename, data_bytes_per_record=ELF_HEX_DEFAULT_RECORD_BYTES):
+        if not 1 <= data_bytes_per_record <= 255:
+            raise ELFPlanError('Intel HEX record data size must be 1..255')
+        self.filename = filename
+        self.record_bytes = data_bytes_per_record
+        self._fh = open(filename, 'w', encoding='ascii', newline='\n',
+                        buffering=1 << 20)
+        self._standard_upper = 0
+        self._wide_base = None
+        self.had_wide_address = False
+
+    def _emit_base(self, address):
+        base = address & ~0xFFFF
+        if address < ELF_ADDRESS_SPACE_SIZE_32:
+            upper = address >> 16
+            if self._wide_base is not None or self._standard_upper != upper:
+                payload = upper.to_bytes(2, 'big')
+                self._fh.write(pack_ihex(
+                    IHEX_EXTENDED_LINEAR_ADDRESS, 0, 2, payload))
+                self._fh.write('\n')
+                self._standard_upper = upper
+                self._wide_base = None
+            return
+
+        self.had_wide_address = True
+        if self._wide_base != base:
+            upper_value = base >> 16
+            width = max(2, (upper_value.bit_length() + 7) // 8)
+            payload = upper_value.to_bytes(width, 'big')
+            self._fh.write(pack_ihex(
+                IHEX_EXTENDED_LINEAR_ADDRESS, 0, len(payload), payload))
+            self._fh.write('\n')
+            self._wide_base = base
+            self._standard_upper = None
+
+    def write(self, address, data):
+        if not data:
+            return
+        data = bytes(data)
+        offset = 0
+        while offset < len(data):
+            current_address = address + offset
+            self._emit_base(current_address)
+            low_address = current_address & 0xFFFF
+            chunk_size = min(
+                self.record_bytes,
+                len(data) - offset,
+                0x10000 - low_address)
+            chunk = data[offset:offset + chunk_size]
+            self._fh.write(pack_ihex(
+                IHEX_DATA, low_address, len(chunk), chunk))
+            self._fh.write('\n')
+            offset += chunk_size
+
+    def close(self, entry_address=None):
+        if self._fh is None:
+            return
+        if (entry_address is not None
+                and 0 <= entry_address < ELF_ADDRESS_SPACE_SIZE_32):
+            self._fh.write(pack_ihex(
+                IHEX_START_LINEAR_ADDRESS,
+                0,
+                4,
+                entry_address.to_bytes(4, 'big')))
+            self._fh.write('\n')
+        self._fh.write(pack_ihex(IHEX_END_OF_FILE, 0, 0, b''))
+        self._fh.write('\n')
+        self._fh.close()
+        self._fh = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+        return False
+
+
+def _write_elf_hex(path, fd, segments, hex_path, record_bytes, entry):
+    extents = []
+    for segment in segments:
+        if segment.filesz:
+            extents.append((
+                segment.vaddr,
+                segment.load_index,
+                segment.offset,
+                segment.filesz,
+            ))
+    extents.sort(key=lambda item: (item[0], item[1]))
+
+    total_file_bytes = 0
+    with _ELFIntelHexWriter(hex_path, record_bytes) as writer:
+        for address, load_index, source_offset, size in extents:
+            remaining = size
+            source_position = source_offset
+            destination_address = address
+            while remaining:
+                chunk_size = min(ELF_IO_CHUNK_SIZE, remaining)
+                chunk = os.pread(fd, chunk_size, source_position)
+                if len(chunk) != chunk_size:
+                    raise ELFFormatError(
+                        f'{path}: truncated file bytes for PT_LOAD segment '
+                        f'#{load_index} at file offset 0x{source_position:x}')
+                writer.write(destination_address, chunk)
+                total_file_bytes += len(chunk)
+                source_position += len(chunk)
+                destination_address += len(chunk)
+                remaining -= len(chunk)
+        writer.close(entry)
+
+    return total_file_bytes, writer.had_wide_address
+
+
+def create_elf_load_plan(elf_path=None,
+                         allowed_range=None,
+                         output_directory=None,
+                         *,
+                         json_filename='elf_load_plan.json',
+                         hex_filename='program.hex',
+                         data_bytes_per_record=ELF_HEX_DEFAULT_RECORD_BYTES,
+                         elf_file=None,
+                         load_range=None,
+                         address_range=None,
+                         allowed_ranges=None,
+                         range_spec=None,
+                         range=None,
+                         output_dir=None,
+                         output_path=None):
+    """Validate an ELF and create a complete streaming load plan.
+
+    Arguments:
+      elf_path: Path to the supplier ELF.
+      allowed_range: One ``(start, end_exclusive)`` pair, a sequence of
+        pairs, or a ``START:END`` string.  Every PT_LOAD memory range and
+        every implicit zero-fill tail must be contained in it.
+      output_directory: Delivery directory; it must not already exist.
+      json_filename: Manifest file name (default ``elf_load_plan.json``).
+      hex_filename: Standard Intel HEX file name (default ``program.hex``).
+
+    The manifest records each PT_LOAD's file and memory ranges, raw and
+    symbolic permissions, entry address, file-backed write ranges and
+    zero-fill ranges.  The HEX contains only actual ELF file bytes; BSS-like
+    tails are represented by JSON clear ranges and are never expanded into
+    HEX records.
+
+    Returns an :class:`ELFLoadPlan`.  Structural and semantic failures raise
+    :class:`ELFError` subclasses with file/header/segment/offset or first
+    address diagnostics and leave no output directory behind.
+    """
+
+    elf_path = elf_path if elf_path is not None else elf_file
+    allowed_range = (allowed_range if allowed_range is not None
+                     else load_range if load_range is not None
+                     else address_range if address_range is not None
+                     else allowed_ranges if allowed_ranges is not None
+                     else range_spec if range_spec is not None
+                     else range)
+    output_directory = (output_directory if output_directory is not None
+                        else output_dir if output_dir is not None
+                        else output_path)
+
+    if elf_path is None:
+        raise ELFPlanError('an ELF file path is required')
+    if allowed_range is None:
+        raise ELFPlanError('an allowed load address range is required')
+    if output_directory is None:
+        raise ELFPlanError('an output directory is required')
+
+    path_text = os.fspath(elf_path)
+    if isinstance(path_text, bytes):
+        path_text = path_text.decode('utf-8', 'replace')
+    output_directory = os.fspath(output_directory)
+    if isinstance(output_directory, bytes):
+        output_directory = output_directory.decode('utf-8', 'replace')
+
+    allowed_ranges = parse_elf_allowed_ranges(allowed_range)
+
+    if os.path.lexists(output_directory):
+        raise ELFPlanError(
+            f'output directory already exists: {output_directory}')
+
+    if not isinstance(json_filename, str) or not json_filename:
+        raise ELFPlanError('json_filename must be a non-empty file name')
+    if not isinstance(hex_filename, str) or not hex_filename:
+        raise ELFPlanError('hex_filename must be a non-empty file name')
+
+    if (isinstance(data_bytes_per_record, bool)
+            or not isinstance(data_bytes_per_record, int)
+            or not 1 <= data_bytes_per_record <= 255):
+        raise ELFPlanError(
+            'data_bytes_per_record must be an integer in 1..255')
+
+    if json_filename == hex_filename:
+        raise ELFPlanError('json_filename and hex_filename must differ')
+
+    workdir = tempfile.mkdtemp(prefix='bincopy-elf-plan-')
+    staging_json = os.path.join(workdir, 'elf-load-plan.json')
+    staging_hex = os.path.join(workdir, 'program.hex')
+
+    try:
+        if not os.path.isfile(path_text):
+            raise ELFPlanError(
+                f'ELF file does not exist or is not a file: {path_text}')
+
+        file_size = os.path.getsize(path_text)
+
+        try:
+            fd = os.open(path_text, os.O_RDONLY)
+        except OSError as exc:
+            raise ELFPlanError(
+                f'{path_text}: cannot open ELF file: {exc}') from exc
+
+        try:
+            info, segments = _parse_elf_header_and_segments(
+                fd, path_text, file_size)
+
+            for segment in segments:
+                memory_end = segment.vaddr + segment.memsz
+                if not _elf_ranges_contain(
+                        allowed_ranges, segment.vaddr, memory_end):
+                    raise ELFValidationError(
+                        f'{path_text}: PT_LOAD segment #{segment.load_index} '
+                        f'(program header #{segment.ph_index} at file offset '
+                        f'0x{segment.ph_offset:x}) memory range '
+                        f'0x{segment.vaddr:x}..0x{memory_end:x} is not '
+                        f'completely inside allowed range(s) '
+                        + ', '.join(f'0x{start:x}..0x{end:x}'
+                                    for start, end in allowed_ranges)
+                        + f'; first address 0x{segment.vaddr:x}')
+
+            entry_address = info['entry']
+            entry_segment = None
+            non_executable_entry_segment = None
+
+            for segment in segments:
+                memory_end = segment.vaddr + segment.memsz
+                if segment.vaddr <= entry_address < memory_end:
+                    if segment.flags & ELF_PF_X:
+                        entry_segment = segment
+                        break
+                    if non_executable_entry_segment is None:
+                        non_executable_entry_segment = segment
+
+            if entry_segment is None:
+                if non_executable_entry_segment is not None:
+                    segment = non_executable_entry_segment
+                    raise ELFValidationError(
+                        f'{path_text}: ELF entry address 0x{entry_address:x} '
+                        f'is inside PT_LOAD segment #{segment.load_index} '
+                        f'(program header #{segment.ph_index}) with '
+                        f'permissions {_elf_permission_string(segment.flags)} '
+                        f'and flags 0x{segment.flags:x}, but that segment is '
+                        'not executable (PF_X)')
+                raise ELFValidationError(
+                    f'{path_text}: ELF entry address 0x{entry_address:x} is '
+                    'not inside any executable PT_LOAD memory range')
+
+            _validate_elf_overlaps(path_text, fd, segments)
+
+            segment_manifests = [
+                _elf_segment_manifest(segment, path_text)
+                for segment in segments
+            ]
+
+            write_ranges = []
+            for segment in sorted(segments,
+                                 key=lambda item: (item.vaddr,
+                                                   item.load_index)):
+                if segment.filesz == 0:
+                    continue
+                write_ranges.append({
+                    'segment_index': segment.load_index,
+                    'program_header_index': segment.ph_index,
+                    'start': segment.vaddr,
+                    'end': segment.vaddr + segment.filesz,
+                    'address': segment.vaddr,
+                    'size': segment.filesz,
+                    'file_offset': segment.offset,
+                    'offset': segment.offset,
+                    'source_offset': segment.offset,
+                    'hex_file': hex_filename,
+                })
+
+            zero_range_list = []
+            zero_range_details = []
+            for segment in sorted(segments,
+                                  key=lambda item: (item.vaddr,
+                                                    item.load_index)):
+                if segment.memsz <= segment.filesz:
+                    continue
+                start = segment.vaddr + segment.filesz
+                end = segment.vaddr + segment.memsz
+                zero_range_list.append([start, end])
+                zero_range_details.append({
+                    'segment_index': segment.load_index,
+                    'program_header_index': segment.ph_index,
+                    'start': start,
+                    'end': end,
+                    'address': start,
+                    'size': end - start,
+                    'length': end - start,
+                    'value': 0,
+                    'operation': 'clear',
+                })
+
+            regions = _build_merged_regions(segments, path_text)
+
+            file_byte_count, wide_hex = _write_elf_hex(
+                path_text,
+                fd,
+                segments,
+                staging_hex,
+                data_bytes_per_record,
+                entry_address)
+        finally:
+            os.close(fd)
+
+        json_path = os.path.join(output_directory, json_filename)
+        hex_path = os.path.join(output_directory, hex_filename)
+
+        all_start = min(segment.vaddr for segment in segments)
+        all_end = max(segment.vaddr + segment.memsz for segment in segments)
+        initialized_bytes = sum(segment.filesz for segment in segments)
+        zero_bytes = sum(segment.memsz - segment.filesz
+                         for segment in segments)
+
+        operations = []
+        for item in write_ranges:
+            operations.append({
+                'type': 'write',
+                'operation': 'write',
+                'address': item['start'],
+                'start': item['start'],
+                'end': item['end'],
+                'size': item['size'],
+                'length': item['size'],
+                'source': hex_filename,
+                'hex_file': hex_filename,
+                'segment_index': item['segment_index'],
+            })
+        for item in zero_range_details:
+            operations.append({
+                'type': 'clear',
+                'operation': 'clear_zero',
+                'address': item['start'],
+                'start': item['start'],
+                'end': item['end'],
+                'size': item['size'],
+                'length': item['size'],
+                'value': 0,
+                'segment_index': item['segment_index'],
+            })
+        operations.sort(key=lambda item: (item['start'],
+                                          0 if item['type'] == 'write' else 1))
+
+        manifest = {
+            'format': 'bincopy-elf-load-plan',
+            'schema_version': 1,
+            'kind': 'elf-load-plan',
+            'generator': f'bincopy {__version__}',
+            'elf_file': path_text,
+            'elf_path': path_text,
+            'source_file': path_text,
+            'file': path_text,
+            'elf': {
+                'path': path_text,
+                'class': info['class'],
+                'elf_class': info['class'],
+                'endian': info['endian'],
+                'machine': info['machine'],
+                'type': info['type'],
+                'entry': entry_address,
+                'program_header_offset': info['phoff'],
+                'program_header_count': info['phnum'],
+                'program_header_entry_size': info['phentsize'],
+            },
+            'entry': entry_address,
+            'entry_address': entry_address,
+            'e_entry': entry_address,
+            'entry_segment_index': entry_segment.load_index,
+            'entry_program_header_index': entry_segment.ph_index,
+            'entry_permissions': _elf_permission_string(entry_segment.flags),
+            'entry_flags': entry_segment.flags,
+            'allowed_range': (
+                list(allowed_ranges[0]) if len(allowed_ranges) == 1
+                else None),
+            'allowed_ranges': [list(item) for item in allowed_ranges],
+            'address_range': (
+                list(allowed_ranges[0]) if len(allowed_ranges) == 1
+                else [min(item[0] for item in allowed_ranges),
+                      max(item[1] for item in allowed_ranges)]),
+            'load_ranges': [list(item) for item in allowed_ranges],
+            'hex_file': hex_filename,
+            'hex_path': hex_path,
+            'json_file': json_filename,
+            'json_path': json_path,
+            'hex_format': ('intel-hex-wide-linear-address-64'
+                           if wide_hex else 'intel-hex-32'),
+            'intel_hex_address_width': 64 if wide_hex else 32,
+            'hex_record_data_bytes': data_bytes_per_record,
+            'application_order': [
+                'write_intel_hex_file_bytes',
+                'clear_zero_ranges',
+                'apply_pt_load_permissions',
+                'set_entry_address',
+            ],
+            'segments': segment_manifests,
+            'segment_count': len(segments),
+            'write_ranges': write_ranges,
+            'data_ranges': write_ranges,
+            'write_range_list': [
+                [item['start'], item['end']] for item in write_ranges
+            ],
+            'data_range_list': [
+                [item['start'], item['end']] for item in write_ranges
+            ],
+            'zero_ranges': zero_range_list,
+            'clear_ranges': zero_range_list,
+            'zero_range_list': zero_range_list,
+            'zero_range_details': zero_range_details,
+            'clear_range_details': zero_range_details,
+            'regions': regions,
+            'merged_regions': regions,
+            'operations': operations,
+            'loader': {
+                'hex_file': hex_filename,
+                'entry_address': entry_address,
+                'entry_permissions': _elf_permission_string(
+                    entry_segment.flags),
+                'segments': [
+                    {
+                        'segment_index': item['segment_index'],
+                        'program_header_index': item['program_header_index'],
+                        'start': item['vaddr'],
+                        'end': item['memory_range'][1],
+                        'flags': item['flags'],
+                        'permissions': item['permissions'],
+                        'readable': item['readable'],
+                        'writable': item['writable'],
+                        'executable': item['executable'],
+                    }
+                    for item in segment_manifests
+                ],
+                'write_ranges': [list(item) for item in (
+                    [wr['start'], wr['end']] for wr in write_ranges)],
+                'clear_ranges': zero_range_list,
+            },
+            'statistics': {
+                'segment_count': len(segments),
+                'initialized_file_bytes': initialized_bytes,
+                'zero_fill_bytes': zero_bytes,
+                'address_span': all_end - all_start,
+                'minimum_address': all_start,
+                'maximum_address_exclusive': all_end,
+                'hex_file_bytes': file_byte_count,
+                'hex_file_size': os.path.getsize(staging_hex),
+            },
+        }
+
+        with open(staging_json, 'w', encoding='utf-8') as fout:
+            json.dump(manifest, fout, indent=2, ensure_ascii=False)
+            fout.write('\n')
+
+        os.mkdir(output_directory)
+        try:
+            json_parent = os.path.dirname(json_path)
+            hex_parent = os.path.dirname(hex_path)
+            if json_parent:
+                os.makedirs(json_parent, exist_ok=True)
+            if hex_parent:
+                os.makedirs(hex_parent, exist_ok=True)
+
+            shutil.move(staging_json, json_path)
+            shutil.move(staging_hex, hex_path)
+        except BaseException:
+            shutil.rmtree(output_directory, ignore_errors=True)
+            raise
+
+        plan = ELFLoadPlan(
+            output_directory=output_directory,
+            json_path=json_path,
+            hex_path=hex_path,
+            elf_file=path_text,
+            allowed_ranges=allowed_ranges,
+            entry_address=entry_address,
+            entry_segment_index=entry_segment.load_index,
+            segments=segment_manifests,
+            write_ranges=write_ranges,
+            zero_ranges=zero_range_list,
+            regions=regions,
+            manifest=manifest)
+        return plan
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+# Descriptive aliases for callers that prefer another API wording.
+create_elf_plan = create_elf_load_plan
+build_elf_load_plan = create_elf_load_plan
+build_elf_plan = create_elf_load_plan
+make_elf_load_plan = create_elf_load_plan
+make_elf_plan = create_elf_load_plan
+generate_elf_load_plan = create_elf_load_plan
+generate_elf_plan = create_elf_load_plan
+prepare_elf_load_plan = create_elf_load_plan
+plan_elf_load = create_elf_load_plan
+elf_load_plan = create_elf_load_plan
+create_elf_loader_plan = create_elf_load_plan
+create_elf_loading_plan = create_elf_load_plan
+elf_plan = create_elf_load_plan
+
+
 def crc_srec(hexstr):
     """Calculate the CRC for given Motorola S-Record hexstring.
 
@@ -5047,6 +6240,37 @@ def _do_uf2_plan(args):
     print(json.dumps(result, indent=2))
 
 
+def _do_elf_plan(args):
+    plan = create_elf_load_plan(
+        elf_path=args.elf,
+        allowed_range=args.allowed_range,
+        output_directory=args.output_directory,
+        json_filename=args.json_name,
+        hex_filename=args.hex_name,
+        data_bytes_per_record=args.record_bytes)
+
+    result = {
+        'output_directory': plan.output_directory,
+        'json_file': plan.json_path,
+        'hex_file': plan.hex_path,
+        'entry_address': plan.entry_address,
+        'entry_segment_index': plan.entry_segment_index,
+        'segment_count': len(plan.segments),
+        'write_range_count': len(plan.write_ranges),
+        'zero_ranges': plan.zero_ranges,
+        'regions': [
+            {
+                'start': region['start'],
+                'end': region['end'],
+                'permissions': region['permissions'],
+                'segment_indices': region['segment_indices'],
+            }
+            for region in plan.regions
+        ],
+    }
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
 def _main():
     parser = argparse.ArgumentParser(
         description='Various binary file format utilities.')
@@ -5259,6 +6483,35 @@ def _main():
         default='program.hex',
         help='Intel HEX file name (default: %(default)s).')
     subparser.set_defaults(func=_do_uf2_plan)
+
+    # The 'elf-plan' subparser.
+    subparser = subparsers.add_parser(
+        'elf-plan',
+        aliases=['elf_plan'],
+        description='Validate PT_LOAD boundaries and create an ELF load '
+                    'manifest plus a streamed Intel HEX program file.')
+    subparser.add_argument('elf', help='Supplier ELF firmware file.')
+    subparser.add_argument(
+        'allowed_range',
+        help=('Allowed half-open load range as START:END, for example '
+              '0x00010000:0x200000000.'))
+    subparser.add_argument(
+        'output_directory',
+        help='Delivery directory; it must not already exist.')
+    subparser.add_argument(
+        '--json-name',
+        default='elf_load_plan.json',
+        help='JSON manifest file name (default: %(default)s).')
+    subparser.add_argument(
+        '--hex-name',
+        default='program.hex',
+        help='Intel HEX file name (default: %(default)s).')
+    subparser.add_argument(
+        '--record-bytes',
+        type=_parse_cli_integer,
+        default=128,
+        help='Data bytes per Intel HEX record, 1..255 (default: %(default)s).')
+    subparser.set_defaults(func=_do_elf_plan)
 
     args = parser.parse_args()
 
