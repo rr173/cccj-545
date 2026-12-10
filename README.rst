@@ -72,6 +72,59 @@ array and hexdump formats:
 
 See the `test suite`_ for additional examples.
 
+UF2 validation and repair plans
+-------------------------------
+
+``BinFile`` auto-detects UF2 files and imports ordinary direct-flash data
+blocks at their 32-bit target addresses:
+
+.. code-block:: pycon
+
+    >>> import bincopy
+    >>> board = bincopy.BinFile("CURRENT.UF2")
+    >>> list(board.segments)
+    [Segment(address=0x1000, data=bytearray(b'...'))]
+
+For a repair station, ``create_uf2_flash_plan()`` validates a supplier
+update and a board readback against one board family, checks block numbering
+and overlapping bytes, and produces a delivery directory containing an
+``erase_sectors.json`` list and a standard Intel HEX file (default names
+``erase_sectors.json`` and ``program.hex``):
+
+.. code-block:: python
+
+    import bincopy
+
+    plan = bincopy.create_uf2_flash_plan(
+        update_file="supplier-update.uf2",
+        readback_file="board-readback.uf2",
+        family_id=0x12345678,
+        writable_range=(0x08000000, 0x08400000),  # 4 KiB-aligned [start, end)
+        output_directory="delivery",
+    )
+
+    print(plan.erase_sectors)
+    print(plan.json_path)
+    print(plan.hex_path)
+
+The planner erases a 4 KiB sector only when an update byte needs a ``0`` to
+``1`` transition; such a sector requires a complete readback.  Non-erased
+sectors contain only legal ``1`` to ``0`` changed bytes, while erased sectors
+are written back with all target non-``0xFF`` bytes, including unchanged
+calibration data from the readback.  Invalid files and semantic conflicts
+raise ``bincopy.UF2Error`` subclasses, name the source file and block or
+address, and leave no delivery directory behind.
+
+The same operation is available on the command line:
+
+.. code-block:: text
+
+   $ bincopy uf2-plan supplier-update.uf2 board-readback.uf2 \
+       0x12345678 0x08000000:0x08400000 delivery
+
+Use ``bincopy uf2-validate file.uf2 --family-id 0x12345678`` to stream and
+inspect UF2 blocks without creating a plan.
+
 Command line tool
 -----------------
 

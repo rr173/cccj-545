@@ -8,7 +8,14 @@ import copy
 import binascii
 import string
 import sys
+import os
+import json
+import struct
+import shutil
+import tempfile
 import argparse
+from array import array
+from bisect import bisect_left
 from collections import namedtuple
 from io import StringIO
 from io import BytesIO
@@ -53,6 +60,1075 @@ class UnsupportedFileFormatError(Error):
 
 class AddDataError(Error):
     pass
+
+
+# UF2 (USB Flashing Format) constants.  A UF2 file is a sequence of
+# fixed-size 512 byte blocks.  See https://github.com/microsoft/uf2.
+UF2_BLOCK_SIZE = 512
+UF2_HEADER_SIZE = 32
+UF2_DATA_SIZE = 476
+UF2_MAGIC_START0 = 0x0A324655  # b'UF2\n' in little-endian byte order.
+UF2_MAGIC_START1 = 0x9E5D5157
+UF2_MAGIC_END = 0x0AB16F30
+UF2_MAGIC_START_BYTES = struct.pack('<II',
+                                   UF2_MAGIC_START0,
+                                   UF2_MAGIC_START1)
+
+UF2_FLAG_NOT_MAIN_FLASH = 0x00000001
+UF2_FLAG_FILE_CONTAINER = 0x00001000
+UF2_FLAG_FAMILY_ID_PRESENT = 0x00002000
+UF2_FLAG_MD5_CHECKSUM = 0x00004000
+UF2_FLAG_EXTENSION_TAGS = 0x00008000
+UF2_SCOPE_EXCLUDED_FLAGS = (UF2_FLAG_NOT_MAIN_FLASH
+                            | UF2_FLAG_FILE_CONTAINER
+                            | UF2_FLAG_MD5_CHECKSUM
+                            | UF2_FLAG_EXTENSION_TAGS)
+
+FLASH_SECTOR_SIZE = 4096
+UINT32_MAX = 0xFFFFFFFF
+UINT32_ADDRESS_SPACE_SIZE = 0x100000000
+
+
+class UF2Error(Error):
+    """Base class for offline UF2 validation and planning errors."""
+
+
+class UF2FormatError(UF2Error):
+    """A UF2 file has a structural error at a particular block."""
+
+
+class UF2ValidationError(UF2Error):
+    """The decoded blocks do not satisfy the board-family contract."""
+
+
+class UF2PlanError(UF2Error):
+    """A flash plan cannot be generated from the two UF2 sources."""
+
+
+UF2Block = namedtuple(
+    'UF2Block',
+    [
+        'index',
+        'offset',
+        'flags',
+        'address',
+        'payload_size',
+        'block_number',
+        'total_blocks',
+        'family_id',
+        'payload',
+    ])
+
+
+class UF2FlashPlan(namedtuple(
+        'UF2FlashPlanBase',
+        [
+            'output_directory',
+            'erase_sectors',
+            'json_path',
+            'hex_path',
+            'update_file',
+            'readback_file',
+            'family_id',
+            'writable_ranges',
+            'update_block_count',
+            'readback_block_count',
+        ])):
+    """Result of :func:`create_uf2_flash_plan`.
+
+    Attribute access is the primary API.  String indexing and common
+    path/address aliases are also supported for callers that prefer
+    mapping-style access.
+    """
+
+    __slots__ = ()
+
+    @property
+    def erase_addresses(self):
+        return self.erase_sectors
+
+    @property
+    def json_file(self):
+        return self.json_path
+
+    @property
+    def hex_file(self):
+        return self.hex_path
+
+    @property
+    def output_dir(self):
+        return self.output_directory
+
+    def to_dict(self):
+        return {
+            'output_directory': self.output_directory,
+            'erase_sectors': list(self.erase_sectors),
+            'json_path': self.json_path,
+            'hex_path': self.hex_path,
+            'update_file': self.update_file,
+            'readback_file': self.readback_file,
+            'family_id': self.family_id,
+            'writable_ranges': [list(item) for item in self.writable_ranges],
+            'update_block_count': self.update_block_count,
+            'readback_block_count': self.readback_block_count,
+        }
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            try:
+                return getattr(self, key)
+            except AttributeError:
+                raise KeyError(key)
+        return super().__getitem__(key)
+
+
+UF2Exception = UF2Error
+UF2DecodeError = UF2FormatError
+
+
+def _uf2_location(filename, block_index, offset=None):
+    if offset is None:
+        offset = block_index * UF2_BLOCK_SIZE
+    return (f"{filename}: UF2 block #{block_index} "
+            f"(byte offset 0x{offset:x})")
+
+
+def iter_uf2_blocks(source, filename=None):
+    """Yield structurally validated :class:`UF2Block` objects.
+
+    `source` is either a path-like object or a binary file-like object.
+    The parser is streaming: only one 512 byte block and its payload are
+    resident at a time.
+
+    Structural errors raise :class:`UF2FormatError` with the file name,
+    zero-based block ordinal and byte offset.
+    """
+
+    close_after = False
+
+    if hasattr(source, 'read'):
+        fin = source
+        if filename is None:
+            filename = getattr(fin, 'name', '<uf2-stream>')
+    else:
+        filename = os.fspath(source) if filename is None else filename
+        fin = open(filename, 'rb')
+        close_after = True
+
+    try:
+        block_index = 0
+
+        while True:
+            block = fin.read(UF2_BLOCK_SIZE)
+
+            if not block:
+                break
+
+            offset = block_index * UF2_BLOCK_SIZE
+
+            if len(block) != UF2_BLOCK_SIZE:
+                raise UF2FormatError(
+                    f"{_uf2_location(filename, block_index, offset)} is "
+                    f"truncated: expected {UF2_BLOCK_SIZE} bytes, got "
+                    f"{len(block)}")
+
+            magic_start0, magic_start1 = struct.unpack_from('<II', block, 0)
+            magic_end = struct.unpack_from('<I', block,
+                                           UF2_BLOCK_SIZE - 4)[0]
+
+            if (magic_start0 != UF2_MAGIC_START0
+                    or magic_start1 != UF2_MAGIC_START1
+                    or magic_end != UF2_MAGIC_END):
+                raise UF2FormatError(
+                    f"{_uf2_location(filename, block_index, offset)} has a "
+                    f"bad UF2 magic number (start=0x{magic_start0:08x}/"
+                    f"0x{magic_start1:08x}, end=0x{magic_end:08x}; expected "
+                    f"0x{UF2_MAGIC_START0:08x}/0x"
+                    f"{UF2_MAGIC_START1:08x}/0x{UF2_MAGIC_END:08x})")
+
+            (flags,
+             address,
+             payload_size,
+             block_number,
+             total_blocks,
+             family_id) = struct.unpack_from('<6I', block, 8)
+
+            if payload_size > UF2_DATA_SIZE:
+                raise UF2FormatError(
+                    f"{_uf2_location(filename, block_index, offset)} declares "
+                    f"payload length {payload_size} bytes, which is outside "
+                    f"the valid range 0..{UF2_DATA_SIZE}")
+
+            payload = bytes(block[UF2_HEADER_SIZE:
+                                   UF2_HEADER_SIZE + payload_size])
+
+            yield UF2Block(index=block_index,
+                           offset=offset,
+                           flags=flags,
+                           address=address,
+                           payload_size=payload_size,
+                           block_number=block_number,
+                           total_blocks=total_blocks,
+                           family_id=family_id,
+                           payload=payload)
+
+            block_index += 1
+    finally:
+        if close_after:
+            fin.close()
+
+
+def read_uf2_blocks(filename, family_id=None, ordinary_only=True):
+    """Read all UF2 blocks into a list.
+
+    This convenience API is intended for small files and tests.  Large
+    planning workloads use the streaming/internal preparation path and do
+    not retain all payloads.  When `family_id` is not ``None``, only
+    blocks carrying the matching family-present identifier are returned.
+    """
+
+    blocks = []
+
+    for block in iter_uf2_blocks(filename):
+        if family_id is not None:
+            if not (block.flags & UF2_FLAG_FAMILY_ID_PRESENT):
+                continue
+            if block.family_id != family_id:
+                continue
+        if ordinary_only and (block.flags & UF2_SCOPE_EXCLUDED_FLAGS):
+            continue
+        blocks.append(block)
+
+    return blocks
+
+
+def is_uf2_data(data):
+    """Return ``True`` if given bytes begin with the UF2 start magic."""
+
+    return isinstance(data, (bytes, bytearray, memoryview)) and \
+        bytes(data[:8]) == UF2_MAGIC_START_BYTES
+
+
+def parse_writable_ranges(writable_range):
+    """Normalize a writable range specification.
+
+    Accepted forms are one ``(start, end_exclusive)`` pair, a sequence
+    of such pairs, or a range string such as ``0x08000000:0x09000000``.
+    The returned tuple contains sorted, normalized ``(start, end)``
+    pairs.  Both endpoints must be aligned to a 4 KiB flash sector.
+    """
+
+    if writable_range is None:
+        raise UF2PlanError('a writable address range is required')
+
+    ranges = []
+
+    if isinstance(writable_range, str):
+        text = writable_range.strip()
+        parts = re.split(r'\s*(?:\:|(?:\.\.)|-)\s*', text, maxsplit=1)
+        if len(parts) != 2:
+            raise UF2PlanError(
+                f"invalid writable range {writable_range!r}; expected "
+                "'START:END'")
+        ranges.append((_parse_address(parts[0]), _parse_address(parts[1])))
+    elif isinstance(writable_range, dict):
+        if 'ranges' in writable_range:
+            return parse_writable_ranges(writable_range['ranges'])
+        start = writable_range.get('start', writable_range.get('minimum'))
+        end = writable_range.get('end', writable_range.get('maximum'))
+        ranges.append((_parse_address(start), _parse_address(end)))
+    elif isinstance(writable_range, (tuple, list)):
+        if (len(writable_range) == 2
+                and isinstance(writable_range[0], (int, str))
+                and isinstance(writable_range[1], (int, str))):
+            ranges.append((_parse_address(writable_range[0]),
+                           _parse_address(writable_range[1])))
+        else:
+            for item in writable_range:
+                if isinstance(item, dict):
+                    ranges.extend(parse_writable_ranges(item))
+                elif isinstance(item, (tuple, list)) and len(item) == 2:
+                    ranges.append((_parse_address(item[0]),
+                                    _parse_address(item[1])))
+                else:
+                    raise UF2PlanError(
+                        f"invalid writable range entry {item!r}")
+    else:
+        raise UF2PlanError(
+            f"unsupported writable range type {type(writable_range).__name__}")
+
+    normalized = []
+    for start, end in ranges:
+        if not (0 <= start < end <= UINT32_ADDRESS_SPACE_SIZE):
+            raise UF2PlanError(
+                f"writable range 0x{start:08x}..0x{end:08x} is outside "
+                f"the 32-bit byte address space")
+        if (start % FLASH_SECTOR_SIZE != 0
+                or end % FLASH_SECTOR_SIZE != 0):
+            raise UF2PlanError(
+                f"writable range 0x{start:08x}..0x{end:08x} is not aligned "
+                f"to {FLASH_SECTOR_SIZE} byte sectors")
+        normalized.append((start, end))
+
+    if not normalized:
+        raise UF2PlanError('at least one writable address range is required')
+
+    return tuple(sorted(normalized))
+
+
+def _parse_address(value):
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip(), 0)
+        except ValueError:
+            raise UF2PlanError(f"invalid address {value!r}")
+    raise UF2PlanError(f"invalid address {value!r}")
+
+
+def _range_contains(ranges, start, end):
+    return any(range_start <= start and end <= range_end
+               for range_start, range_end in ranges)
+
+
+def _format_addresses(addresses, limit=20):
+    addresses = sorted(addresses)
+    if len(addresses) <= limit:
+        return ', '.join(f'0x{address:08x}' for address in addresses)
+    shown = ', '.join(f'0x{address:08x}' for address in addresses[:limit])
+    return (f'{shown}, ... ({len(addresses)} addresses total; '
+            f'first {limit} shown)')
+
+
+def _read_file_at(path, offset, size):
+    # Use pread so repeated diagnostic reads do not depend on Python
+    # buffered seek/read behaviour for randomly ordered UF2 blocks.
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        data = os.pread(fd, size, offset)
+        if len(data) < size:
+            data += b'\x00' * (size - len(data))
+        return data
+    finally:
+        os.close(fd)
+
+
+def _read_at_handle(fin, offset, size):
+    data = os.pread(fin.fileno(), size, offset)
+    if len(data) < size:
+        data += b'\x00' * (size - len(data))
+    return data
+
+
+def _read_sector(fin, sector_start):
+    fin.seek(sector_start)
+    data = fin.read(FLASH_SECTOR_SIZE)
+    if len(data) < FLASH_SECTOR_SIZE:
+        # Sparse temporary images read as zero in holes.  The separate
+        # coverage file decides whether a byte is actually present.
+        data += b'\x00' * (FLASH_SECTOR_SIZE - len(data))
+    return data
+
+
+class IntelHexWriter:
+    """Stream a standard Intel HEX file without building a large image."""
+
+    def __init__(self, filename, data_bytes_per_record=32):
+        self.filename = filename
+        self.data_bytes_per_record = data_bytes_per_record
+        self._fh = open(filename, 'w', encoding='ascii', newline='\n')
+        self._upper_address = 0
+
+    def close(self):
+        if self._fh is not None:
+            self._fh.write(pack_ihex(IHEX_END_OF_FILE, 0, 0, b''))
+            self._fh.write('\n')
+            self._fh.close()
+            self._fh = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if exc_type is None:
+            self.close()
+        else:
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
+        return False
+
+    def write(self, address, data):
+        if not data:
+            return
+
+        data = bytes(data)
+        offset = 0
+
+        while offset < len(data):
+            current_address = address + offset
+            upper = current_address >> 16
+
+            if upper != self._upper_address:
+                self._fh.write(pack_ihex(IHEX_EXTENDED_LINEAR_ADDRESS,
+                                          0,
+                                          2,
+                                          upper.to_bytes(2, 'big')))
+                self._fh.write('\n')
+                self._upper_address = upper
+
+            low_address = current_address & 0xFFFF
+            chunk_size = min(self.data_bytes_per_record,
+                             len(data) - offset,
+                             0x10000 - low_address)
+            chunk = data[offset:offset + chunk_size]
+            self._fh.write(pack_ihex(IHEX_DATA,
+                                      low_address,
+                                      len(chunk),
+                                      chunk))
+            self._fh.write('\n')
+            offset += chunk_size
+
+
+UF2SourceImage = namedtuple(
+    'UF2SourceImage',
+    [
+        'path',
+        'family_id',
+        'total_blocks',
+        'block_count',
+        'sector_starts',
+        'data_path',
+        'coverage_path',
+    ])
+
+
+def _normalize_family_id(family_id):
+    if isinstance(family_id, str):
+        family_id = int(family_id.strip(), 0)
+
+    if isinstance(family_id, bool) or not isinstance(family_id, int):
+        raise UF2PlanError(
+            f"board family ID must be an integer, got {family_id!r}")
+
+    if not 0 <= family_id <= UINT32_MAX:
+        raise UF2PlanError(
+            f"board family ID 0x{family_id:x} is outside the 32-bit range")
+
+    return family_id
+
+
+def _format_numbers(numbers, limit=20):
+    numbers = sorted(numbers)
+    if len(numbers) <= limit:
+        return ', '.join(str(number) for number in numbers)
+    shown = ', '.join(str(number) for number in numbers[:limit])
+    return f'{shown}, ... ({len(numbers)} numbers total; first {limit} shown)'
+
+
+def _is_ordinary_target_block(block, family_id):
+    return (bool(block.flags & UF2_FLAG_FAMILY_ID_PRESENT)
+            and block.family_id == family_id
+            and not (block.flags & UF2_SCOPE_EXCLUDED_FLAGS))
+
+
+def _prepare_uf2_source(path, family_id, writable_ranges, workdir, label):
+    """Validate one UF2 source and build sorted 4 KiB sector images.
+
+    The source is streamed once for structural and board-family checks.
+    Compact block metadata is then sorted by address and used to write
+    one contiguous 4 KiB data record plus one coverage record for every
+    touched sector.  This keeps the working set small and avoids random
+    reads from large sparse images.
+    """
+
+    path = os.fspath(path)
+    family_id = _normalize_family_id(family_id)
+
+    if not os.path.isfile(path):
+        raise UF2PlanError(f"UF2 file does not exist or is not a file: {path}")
+
+    file_size = os.path.getsize(path)
+    data_path = os.path.join(workdir, f'{label}.sector-data.bin')
+    coverage_path = os.path.join(workdir, f'{label}.sector-coverage.bin')
+
+    rec_start = array('I')
+    rec_length = array('H')
+    rec_number = array('I')
+    rec_offset = array('Q')
+
+    declared_total = None
+    seen = None
+    first_offset = None
+    first_address = None
+    first_length = None
+    first_info = None
+    seen_numbers = None
+    sector_set = set()
+    target_block_count = 0
+
+    for block in iter_uf2_blocks(path):
+        if not _is_ordinary_target_block(block, family_id):
+            # Other board families and out-of-scope container/non-flash
+            # blocks are still structurally parsed by iter_uf2_blocks(),
+            # but are not part of this board-family plan.
+            continue
+
+        target_block_count += 1
+        total_blocks = block.total_blocks
+
+        if declared_total is None:
+            if total_blocks == 0:
+                raise UF2ValidationError(
+                    f"{_uf2_location(path, block.index, block.offset)}: "
+                    "current board family declares total block count 0")
+
+            declared_total = total_blocks
+            physical_block_count = file_size // UF2_BLOCK_SIZE
+
+            if total_blocks <= physical_block_count:
+                seen = bytearray(total_blocks)
+                first_offset = array('Q', [0]) * total_blocks
+                first_address = array('I', [0]) * total_blocks
+                first_length = array('H', [0]) * total_blocks
+            else:
+                seen_numbers = set()
+                first_info = {}
+        elif total_blocks != declared_total:
+            raise UF2ValidationError(
+                f"{path}: current family 0x{family_id:08x} blocks declare "
+                f"different total block counts: block number "
+                f"{block.block_number} at {_uf2_location(path, block.index, block.offset)} "
+                f"declares {total_blocks}, while the first current-family "
+                f"block declared {declared_total}")
+
+        block_number = block.block_number
+
+        if block_number >= declared_total:
+            raise UF2ValidationError(
+                f"{_uf2_location(path, block.index, block.offset)}: block "
+                f"number {block_number} is outside 0.."
+                f"{declared_total - 1} for family 0x{family_id:08x}")
+
+        # Repeated block numbers must have identical address and payload.
+        if seen is not None:
+            if seen[block_number] == 0:
+                seen[block_number] = 1
+                first_offset[block_number] = block.offset
+                first_address[block_number] = block.address
+                first_length[block_number] = block.payload_size
+            else:
+                if (first_address[block_number] != block.address
+                        or first_length[block_number]
+                        != block.payload_size):
+                    first_off = first_offset[block_number]
+                    raise UF2ValidationError(
+                        f"{path}: duplicate block number {block_number} has "
+                        f"conflicting location/content metadata: first at "
+                        f"{_uf2_location(path, first_off // UF2_BLOCK_SIZE, first_off)} "
+                        f"address=0x{first_address[block_number]:08x}, "
+                        f"payload_length={first_length[block_number]}; "
+                        f"repeat at {_uf2_location(path, block.index, block.offset)} "
+                        f"address=0x{block.address:08x}, "
+                        f"payload_length={block.payload_size}")
+
+                first_payload = _read_file_at(
+                    path,
+                    first_offset[block_number] + UF2_HEADER_SIZE,
+                    first_length[block_number])
+
+                if first_payload != block.payload:
+                    first_off = first_offset[block_number]
+                    raise UF2ValidationError(
+                        f"{path}: duplicate block number {block_number} has "
+                        f"different payloads at "
+                        f"{_uf2_location(path, first_off // UF2_BLOCK_SIZE, first_off)} "
+                        f"and {_uf2_location(path, block.index, block.offset)}; "
+                        "a repeated block number must declare the same "
+                        "address and the same effective payload")
+        else:
+            if block_number not in first_info:
+                first_info[block_number] = (
+                    block.offset, block.address, block.payload_size)
+                seen_numbers.add(block_number)
+            else:
+                first_off, first_addr, first_len = first_info[block_number]
+                if first_addr != block.address or first_len != block.payload_size:
+                    raise UF2ValidationError(
+                        f"{path}: duplicate block number {block_number} has "
+                        "conflicting location/content metadata")
+                first_payload = _read_file_at(
+                    path, first_off + UF2_HEADER_SIZE, first_len)
+                if first_payload != block.payload:
+                    raise UF2ValidationError(
+                        f"{path}: duplicate block number {block_number} has "
+                        "different payloads")
+
+        start = block.address
+        length = block.payload_size
+        end = start + length
+
+        if not _range_contains(writable_ranges, start, end):
+            raise UF2ValidationError(
+                f"{path}: {_uf2_location(path, block.index, block.offset)} "
+                f"block number {block_number} covers "
+                f"0x{start:08x}..0x{end:08x}, which is not completely "
+                f"inside writable range(s) "
+                + ', '.join(f'0x{a:08x}..0x{b:08x}'
+                            for a, b in writable_ranges))
+
+        rec_start.append(start)
+        rec_length.append(length)
+        rec_number.append(block_number)
+        rec_offset.append(block.offset)
+
+        if length:
+            first_sector = start // FLASH_SECTOR_SIZE
+            last_sector = (end - 1) // FLASH_SECTOR_SIZE
+            for sector_number in range(first_sector, last_sector + 1):
+                sector_set.add(sector_number * FLASH_SECTOR_SIZE)
+
+    if target_block_count == 0:
+        raise UF2ValidationError(
+            f"{path}: no ordinary UF2 data block with board family ID "
+            f"0x{family_id:08x} and the family-ID-present flag was found")
+
+    # Completeness: every number in [0, declared_total) must occur.
+    if seen is not None:
+        missing = [number for number, present in enumerate(seen)
+                   if not present]
+        if missing:
+            raise UF2ValidationError(
+                f"{path}: current family 0x{family_id:08x} is missing "
+                f"{len(missing)} of {declared_total} block(s); missing "
+                f"block numbers: {_format_numbers(missing)}")
+    else:
+        missing_count = declared_total - len(seen_numbers)
+        first_missing = []
+        number = 0
+        while number < declared_total and len(first_missing) < 20:
+            if number not in seen_numbers:
+                first_missing.append(number)
+            number += 1
+        raise UF2ValidationError(
+            f"{path}: current family 0x{family_id:08x} is missing at least "
+            f"{missing_count} of {declared_total} block(s); first missing "
+            f"block numbers: {_format_numbers(first_missing)}")
+
+    sector_starts = sorted(sector_set)
+
+    # Packed sort key is ``(start_address << 32) | record_index``.
+    ordered_records = [
+        (int(rec_start[index]) << 32) | index
+        for index in range(len(rec_start))
+    ]
+    ordered_records.sort()
+
+    source_fh = open(path, 'rb', buffering=0)
+
+    try:
+        with open(data_path, 'wb', buffering=1 << 20) as sector_data, \
+                open(coverage_path, 'wb', buffering=1 << 20) as sector_coverage:
+
+            for sector_start in sector_starts:
+                sector_bytes = bytearray(FLASH_SECTOR_SIZE)
+                sector_present = bytearray(FLASH_SECTOR_SIZE)
+
+                # A payload is at most 476 bytes, so only records starting
+                # in [sector_start-476, sector_start+4096) can intersect.
+                lower_key = max(0,
+                                sector_start - UF2_DATA_SIZE) << 32
+                upper_key = (sector_start + FLASH_SECTOR_SIZE) << 32
+                first_position = bisect_left(ordered_records, lower_key)
+                last_position = bisect_left(ordered_records, upper_key)
+
+                for position in range(first_position, last_position):
+                    packed_record = ordered_records[position]
+                    record_index = packed_record & UINT32_MAX
+                    start = packed_record >> 32
+                    length = rec_length[record_index]
+
+                    if length == 0:
+                        continue
+
+                    end = start + length
+                    if end <= sector_start or start >= sector_start + FLASH_SECTOR_SIZE:
+                        continue
+
+                    payload = _read_at_handle(
+                        source_fh,
+                        rec_offset[record_index] + UF2_HEADER_SIZE,
+                        length)
+
+                    overlap_start = max(start, sector_start)
+                    overlap_end = min(end,
+                                       sector_start + FLASH_SECTOR_SIZE)
+                    payload_offset = overlap_start - start
+                    destination_offset = overlap_start - sector_start
+                    overlap_length = overlap_end - overlap_start
+
+                    covered_slice = sector_present[
+                        destination_offset:
+                        destination_offset + overlap_length]
+
+                    if b'\x01' in covered_slice:
+                        for index_in_overlap in range(overlap_length):
+                            destination = destination_offset + index_in_overlap
+                            new_byte = payload[payload_offset + index_in_overlap]
+
+                            if (sector_present[destination]
+                                    and sector_bytes[destination] != new_byte):
+                                address = sector_start + destination
+                                other_number = None
+                                other_location = None
+                                other_value = None
+
+                                for earlier_position in range(
+                                        first_position, position):
+                                    earlier_packed = ordered_records[
+                                        earlier_position]
+                                    earlier_index = (
+                                        earlier_packed & UINT32_MAX)
+                                    earlier_start = earlier_packed >> 32
+                                    earlier_length = rec_length[
+                                        earlier_index]
+                                    earlier_end = earlier_start + earlier_length
+
+                                    if not (earlier_start <= address
+                                            < earlier_end):
+                                        continue
+
+                                    earlier_offset = rec_offset[
+                                        earlier_index]
+                                    earlier_value = _read_at_handle(
+                                        source_fh,
+                                        earlier_offset + UF2_HEADER_SIZE
+                                        + (address - earlier_start),
+                                        1)
+
+                                    if (earlier_value
+                                            and earlier_value[0] != new_byte):
+                                        other_number = rec_number[
+                                            earlier_index]
+                                        other_location = _uf2_location(
+                                            path,
+                                            earlier_offset // UF2_BLOCK_SIZE,
+                                            earlier_offset)
+                                        other_value = earlier_value[0]
+                                        break
+
+                                current_location = _uf2_location(
+                                    path,
+                                    rec_offset[record_index] // UF2_BLOCK_SIZE,
+                                    rec_offset[record_index])
+
+                                if other_number is not None:
+                                    other_text = (
+                                        f"; conflicting earlier block number "
+                                        f"{other_number} at {other_location} "
+                                        f"provides 0x{other_value:02x}")
+                                else:
+                                    other_text = (
+                                        f"; already merged byte is "
+                                        f"0x{sector_bytes[destination]:02x}")
+
+                                raise UF2ValidationError(
+                                    f"{path}: different UF2 block numbers "
+                                    f"overlap at address 0x{address:08x} "
+                                    f"with inconsistent bytes: block number "
+                                    f"{rec_number[record_index]} at "
+                                    f"{current_location} provides "
+                                    f"0x{new_byte:02x}{other_text}")
+
+                    sector_bytes[destination_offset:
+                                  destination_offset + overlap_length] = \
+                        payload[payload_offset:payload_offset + overlap_length]
+                    sector_present[destination_offset:
+                                   destination_offset + overlap_length] = \
+                        b'\x01' * overlap_length
+
+                sector_data.write(sector_bytes)
+                sector_coverage.write(sector_present)
+    finally:
+        source_fh.close()
+
+    return UF2SourceImage(
+        path=path,
+        family_id=family_id,
+        total_blocks=declared_total,
+        block_count=target_block_count,
+        sector_starts=sector_starts,
+        data_path=data_path,
+        coverage_path=coverage_path)
+
+
+_SECTOR_BIT_COUNT = FLASH_SECTOR_SIZE * 8
+_SECTOR_INTEGER_MASK = (1 << _SECTOR_BIT_COUNT) - 1
+_FULL_COVERAGE = b'\x01' * FLASH_SECTOR_SIZE
+
+
+def _coverage_lane_mask(coverage):
+    """Convert per-byte 0/1 coverage to a little-endian byte-lane mask."""
+
+    return int.from_bytes(coverage.replace(b'\x01', b'\xff'), 'little')
+
+
+def _missing_byte_addresses(sector_start, coverage, required_coverage=None):
+    if required_coverage is None:
+        return [sector_start + offset
+                for offset, present in enumerate(coverage) if not present]
+
+    return [sector_start + offset
+            for offset, present in enumerate(coverage)
+            if present and not required_coverage[offset]]
+
+
+def _emit_non_ff_runs(writer, sector_start, target):
+    """Write contiguous runs of target bytes that are not erased FF."""
+
+    for match in re.finditer(rb'[^\xff]+', bytes(target)):
+        writer.write(sector_start + match.start(),
+                     target[match.start():match.end()])
+
+
+def _emit_changed_runs(writer, sector_start, update_bytes, update_present,
+                       readback_bytes, readback_present,
+                       update_mask, readback_mask):
+    """Write contiguous changed byte runs for a non-erased sector."""
+
+    both_mask = update_mask & readback_mask
+    update_valid = int.from_bytes(update_bytes, 'little') & both_mask
+    readback_valid = int.from_bytes(readback_bytes, 'little') & both_mask
+    changed = (update_valid ^ readback_valid).to_bytes(
+        FLASH_SECTOR_SIZE, 'little')
+
+    # A nonzero XOR byte means the corresponding flash byte differs.
+    for match in re.finditer(rb'[^\x00]+', changed):
+        start = match.start()
+        end = match.end()
+        writer.write(sector_start + start, update_bytes[start:end])
+
+
+def _build_plan_artifacts(update, readback, hex_path):
+    """Perform the single sector comparison/HEX generation pass.
+
+    Returns ``(erase_sectors, problems)``.  The HEX is streamed to
+    `hex_path` (usually a temporary staging file); callers only move it
+    into the delivery directory after all checks succeed.
+    """
+
+    erase_sectors = []
+    problems = []
+    readback_index = 0
+    readback_sectors = readback.sector_starts
+
+    with IntelHexWriter(hex_path) as writer, \
+            open(update.data_path, 'rb', buffering=0) as update_data, \
+            open(update.coverage_path, 'rb',
+                 buffering=0) as update_coverage, \
+            open(readback.data_path, 'rb',
+                 buffering=0) as readback_data, \
+            open(readback.coverage_path, 'rb',
+                 buffering=0) as readback_coverage:
+
+        for sector_index, sector_start in enumerate(update.sector_starts):
+            update_bytes = update_data.read(FLASH_SECTOR_SIZE)
+            update_present = update_coverage.read(FLASH_SECTOR_SIZE)
+
+            if len(update_bytes) < FLASH_SECTOR_SIZE:
+                update_bytes += b'\x00' * (
+                    FLASH_SECTOR_SIZE - len(update_bytes))
+            if len(update_present) < FLASH_SECTOR_SIZE:
+                update_present += b'\x00' * (
+                    FLASH_SECTOR_SIZE - len(update_present))
+
+            while (readback_index < len(readback_sectors)
+                   and readback_sectors[readback_index] < sector_start):
+                readback_index += 1
+
+            if (readback_index < len(readback_sectors)
+                    and readback_sectors[readback_index] == sector_start):
+                readback_data.seek(readback_index * FLASH_SECTOR_SIZE)
+                readback_coverage.seek(
+                    readback_index * FLASH_SECTOR_SIZE)
+                readback_bytes = readback_data.read(FLASH_SECTOR_SIZE)
+                readback_present = readback_coverage.read(
+                    FLASH_SECTOR_SIZE)
+
+                if len(readback_bytes) < FLASH_SECTOR_SIZE:
+                    readback_bytes += b'\x00' * (
+                        FLASH_SECTOR_SIZE - len(readback_bytes))
+                if len(readback_present) < FLASH_SECTOR_SIZE:
+                    readback_present += b'\x00' * (
+                        FLASH_SECTOR_SIZE - len(readback_present))
+            else:
+                readback_bytes = b'\x00' * FLASH_SECTOR_SIZE
+                readback_present = b'\x00' * FLASH_SECTOR_SIZE
+
+            update_mask = _coverage_lane_mask(update_present)
+            readback_mask = _coverage_lane_mask(readback_present)
+            both_mask = update_mask & readback_mask
+
+            missing_update = _missing_byte_addresses(
+                sector_start, update_present, readback_present)
+
+            if missing_update:
+                problems.append(
+                    f"local readback {readback.path} is missing "
+                    f"{len(missing_update)} byte(s) required by the update; "
+                    f"missing addresses: "
+                    f"{_format_addresses(missing_update)}")
+
+            update_integer = int.from_bytes(update_bytes, 'little')
+            readback_integer = int.from_bytes(readback_bytes, 'little')
+
+            # Bits set in the new byte but clear in the current readback
+            # are 0 -> 1 transitions and require a 4 KiB erase.
+            transition = ((update_integer & ~readback_integer
+                           & _SECTOR_INTEGER_MASK) & both_mask)
+            needs_erase = bool(transition)
+
+            if needs_erase:
+                erase_sectors.append(sector_start)
+
+                missing_readback = _missing_byte_addresses(
+                    sector_start, readback_present)
+
+                if missing_readback:
+                    problems.append(
+                        f"sector starting at 0x{sector_start:08x} requires "
+                        "an erase because an update byte needs a 0 -> 1 "
+                        "transition, but the complete 4 KiB readback is not "
+                        f"available from {readback.path}; missing addresses: "
+                        f"{_format_addresses(missing_readback)}")
+
+                # After erase all bytes are FF.  The target is update values
+                # where the update covers the byte, otherwise the complete
+                # readback value (calibration preservation).
+                if update_present == _FULL_COVERAGE:
+                    target = update_bytes
+                else:
+                    target = bytearray(readback_bytes)
+                    for offset, present in enumerate(update_present):
+                        if present:
+                            target[offset] = update_bytes[offset]
+
+                _emit_non_ff_runs(writer, sector_start, target)
+            else:
+                _emit_changed_runs(
+                    writer,
+                    sector_start,
+                    update_bytes,
+                    update_present,
+                    readback_bytes,
+                    readback_present,
+                    update_mask,
+                    readback_mask)
+
+    return erase_sectors, problems
+
+
+
+def create_uf2_flash_plan(update_file,
+                           readback_file,
+                           family_id,
+                           writable_range,
+                           output_directory,
+                           json_filename='erase_sectors.json',
+                           hex_filename='program.hex'):
+    """Validate two UF2 sources and create an offline flash plan.
+
+    Arguments:
+      update_file: Supplier UF2 update.
+      readback_file: UF2 image read back from the repair board.
+      family_id: Target board family ID (the UF2 family-ID field).
+      writable_range: One ``(start, end_exclusive)`` pair or a sequence of
+        4 KiB-aligned ranges.
+      output_directory: Delivery directory; it must not already exist.
+      json_filename: Name of the JSON erase-sector list inside the
+        delivery directory.
+      hex_filename: Name of the standard Intel HEX program file.
+
+    Returns a :class:`UF2FlashPlan` with the erase sector addresses and
+    artifact paths.  On any validation or planning error no delivery
+    directory is left behind and the caller process remains usable for
+    another request.
+    """
+
+    output_directory = os.fspath(output_directory)
+    ranges = parse_writable_ranges(writable_range)
+    family_id = _normalize_family_id(family_id)
+
+    if os.path.exists(output_directory):
+        raise UF2PlanError(
+            f"delivery directory already exists: {output_directory}")
+
+    workdir = tempfile.mkdtemp(prefix='bincopy-uf2-plan-')
+
+    try:
+        update = _prepare_uf2_source(update_file,
+                                      family_id,
+                                      ranges,
+                                      workdir,
+                                      'update')
+        readback = _prepare_uf2_source(readback_file,
+                                       family_id,
+                                       ranges,
+                                       workdir,
+                                       'readback')
+
+        staging_hex = os.path.join(workdir, 'staging-program.hex')
+        erase_sectors, problems = _build_plan_artifacts(
+            update, readback, staging_hex)
+
+        if problems:
+            raise UF2PlanError('\n'.join(problems))
+
+        try:
+            os.mkdir(output_directory)
+
+            json_path = os.path.join(output_directory, json_filename)
+            hex_path = os.path.join(output_directory, hex_filename)
+
+            with open(json_path, 'w', encoding='utf-8') as fout:
+                json.dump(erase_sectors, fout, indent=2)
+                fout.write('\n')
+
+            # The HEX was streamed to temporary storage until all semantic
+            # checks passed; move it into the new delivery directory.
+            shutil.move(staging_hex, hex_path)
+        except BaseException:
+            # A failed request must not leave a partial delivery.
+            shutil.rmtree(output_directory, ignore_errors=True)
+            raise
+
+        return UF2FlashPlan(
+            output_directory=output_directory,
+            erase_sectors=list(erase_sectors),
+            json_path=json_path,
+            hex_path=hex_path,
+            update_file=os.fspath(update_file),
+            readback_file=os.fspath(readback_file),
+            family_id=family_id,
+            writable_ranges=ranges,
+            update_block_count=update.block_count,
+            readback_block_count=readback.block_count)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+# Descriptive aliases for callers that prefer another API wording.
+create_uf2_update_plan = create_uf2_flash_plan
+create_uf2_plan = create_uf2_flash_plan
+build_uf2_flash_plan = create_uf2_flash_plan
+build_uf2_plan = create_uf2_flash_plan
+make_uf2_flash_plan = create_uf2_flash_plan
+make_uf2_plan = create_uf2_flash_plan
+generate_uf2_flash_plan = create_uf2_flash_plan
+prepare_uf2_flash_plan = create_uf2_flash_plan
+plan_uf2_update = create_uf2_flash_plan
+uf2_plan = create_uf2_flash_plan
 
 
 def crc_srec(hexstr):
@@ -913,13 +1989,16 @@ class BinFile:
         return self._segments
 
     def add(self, data, overwrite=False):
-        """Add given data string by guessing its format. The format must be
-        Motorola S-Records, Intel HEX or TI-TXT. Set `overwrite` to
-        ``True`` to allow already added data to be overwritten.
+        """Add given data by guessing its format. Supported formats are
+        Motorola S-Records, Intel HEX, TI-TXT, Verilog VMEM and UF2.
+        Set `overwrite` to ``True`` to allow already added data to be
+        overwritten.
 
         """
 
-        if is_srec(data):
+        if is_uf2_data(data):
+            self.add_uf2(data, overwrite)
+        elif is_srec(data):
             self.add_srec(data, overwrite)
         elif is_ihex(data):
             self.add_ihex(data, overwrite)
@@ -929,6 +2008,46 @@ class BinFile:
             self.add_verilog_vmem(data, overwrite)
         else:
             raise UnsupportedFileFormatError()
+
+    def add_uf2(self, data, overwrite=False, family_id=None,
+                ordinary_only=True):
+        """Add UF2 blocks from bytes or a binary file-like object.
+
+        UF2 addresses are byte addresses and are used directly.  When
+        `family_id` is given, only blocks carrying the family-ID-present
+        flag and that identifier are added.  By default file-container,
+        non-main-flash, MD5-checksum and extension-tag blocks are skipped
+        as they are outside the ordinary direct-flash data scope.
+        """
+
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            source = BytesIO(bytes(data))
+        elif hasattr(data, 'read'):
+            source = data
+        else:
+            raise Error(
+                "expected UF2 bytes or a binary file-like object, "
+                f"got {type(data).__name__}")
+
+        for block in iter_uf2_blocks(source):
+            if family_id is not None:
+                if not (block.flags & UF2_FLAG_FAMILY_ID_PRESENT):
+                    continue
+                if block.family_id != family_id:
+                    continue
+
+            if ordinary_only and (block.flags & UF2_SCOPE_EXCLUDED_FLAGS):
+                continue
+
+            # UF2 addresses are byte addresses.  Keep the segment's word
+            # size at one even if the BinFile was constructed for another
+            # legacy word size.
+            self._segments.add(
+                Segment(block.address,
+                        block.address + block.payload_size,
+                        bytearray(block.payload),
+                        1),
+                overwrite)
 
     def add_srec(self, records, overwrite=False):
         """Add given Motorola S-Records string. Set `overwrite` to ``True`` to
@@ -1179,19 +2298,46 @@ class BinFile:
             segment.word_size_bytes = 2
 
     def add_file(self, filename, overwrite=False):
-        """Open given file and add its data by guessing its format. The format
-        must be Motorola S-Records, Intel HEX, TI-TXT. Set `overwrite`
-        to ``True`` to allow already added data to be overwritten.
+        """Open given file and add its data by guessing its format.
+
+        Supported formats include Motorola S-Records, Intel HEX, TI-TXT,
+        Verilog VMEM, ELF (via the dedicated helper/auto fallback) and
+        UF2.  Set `overwrite` to ``True`` to allow already added data to
+        be overwritten.
 
         """
 
-        with open(filename, 'r') as fin:
+        with open(filename, 'rb') as fin:
+            magic_prefix = fin.read(8)
+
+            if magic_prefix == UF2_MAGIC_START_BYTES:
+                fin.seek(0)
+                self.add_uf2(fin, overwrite=overwrite)
+                return
+
+            fin.seek(0)
+
             try:
-                data = fin.read()
+                data = fin.read().decode('utf-8')
             except UnicodeDecodeError:
                 raise UnsupportedFileFormatError()
 
         self.add(data, overwrite)
+
+    def add_uf2_file(self, filename, overwrite=False, family_id=None,
+                     ordinary_only=True):
+        """Open a UF2 file and add its ordinary flash data blocks.
+
+        Set `overwrite` to ``True`` to allow overlapping or repeated
+        segments to overwrite existing data.  See :meth:`add_uf2` for
+        family filtering.
+        """
+
+        with open(filename, 'rb') as fin:
+            self.add_uf2(fin,
+                         overwrite=overwrite,
+                         family_id=family_id,
+                         ordinary_only=ordinary_only)
 
     def add_srec_file(self, filename, overwrite=False):
         """Open given Motorola S-Records file and add its records. Set
@@ -1902,7 +3048,8 @@ def _convert_input_format_type(value):
                     f"invalid binary address '{items[1]}'")
 
         args = (address, )
-    elif fmt in ['ihex', 'srec', 'auto', 'ti_txt', 'verilog_vmem', 'elf']:
+    elif fmt in ['ihex', 'srec', 'auto', 'ti_txt', 'verilog_vmem', 'elf',
+                 'uf2']:
         pass
     else:
         raise argparse.ArgumentTypeError(f"invalid input format '{fmt}'")
@@ -1989,6 +3136,8 @@ def _do_convert_add_file(bf, input_format, infile, overwrite):
             bf.add_verilog_vmem_file(infile, *args, overwrite=overwrite)
         elif fmt == 'elf':
             bf.add_elf_file(infile, *args, overwrite=overwrite)
+        elif fmt == 'uf2':
+            bf.add_uf2_file(infile, overwrite=overwrite)
     except AddDataError:
         sys.exit('overlapping segments detected, give --overwrite to overwrite '
                  'overlapping segments')
@@ -2122,6 +3271,53 @@ def _do_fill(args):
             fout.write(data)
 
 
+def _parse_cli_integer(value):
+    try:
+        return int(value, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid integer '{value}'")
+
+
+def _do_uf2_validate(args):
+    blocks = read_uf2_blocks(
+        args.file,
+        family_id=args.family_id,
+        ordinary_only=not args.include_out_of_scope)
+
+    for block in blocks:
+        print(
+            f"block={block.index} offset=0x{block.offset:08x} "
+            f"flags=0x{block.flags:08x} address=0x{block.address:08x} "
+            f"payload_size={block.payload_size} block_number="
+            f"{block.block_number} total_blocks={block.total_blocks} "
+            f"family_id=0x{block.family_id:08x} "
+            f"payload={binascii.hexlify(block.payload[:32]).decode('ascii')}"
+            + ('...' if block.payload_size > 32 else ''))
+
+    print(f"Validated {len(blocks)} selected UF2 block(s) in {args.file}")
+
+
+def _do_uf2_plan(args):
+    plan = create_uf2_flash_plan(
+        update_file=args.update,
+        readback_file=args.readback,
+        family_id=args.family_id,
+        writable_range=args.writable_range,
+        output_directory=args.output_directory,
+        json_filename=args.json_name,
+        hex_filename=args.hex_name)
+
+    result = {
+        'output_directory': plan.output_directory,
+        'erase_sectors': plan.erase_sectors,
+        'json_file': plan.json_path,
+        'hex_file': plan.hex_path,
+        'update_block_count': plan.update_block_count,
+        'readback_block_count': plan.readback_block_count,
+    }
+    print(json.dumps(result, indent=2))
+
+
 def _main():
     parser = argparse.ArgumentParser(
         description='Various binary file format utilities.')
@@ -2163,9 +3359,10 @@ def _main():
         action='append',
         default=[],
         type=_convert_input_format_type,
-        help=('Input format auto, srec, ihex, ti_txt, verilog_vmem, elf, or '
-              'binary[,<address>] (default: auto). This argument may be repeated, '
-              'selecting the input format for each input file.'))
+        help=('Input format auto, srec, ihex, ti_txt, verilog_vmem, elf, '
+              'uf2, or binary[,<address>] (default: auto). This argument '
+              'may be repeated, selecting the input format for each input '
+              'file.'))
     subparser.add_argument(
         '-o', '--output-format',
         default='hexdump',
@@ -2265,6 +3462,52 @@ def _main():
         help=('Output file, or - to print to standard output. Modifies the '
               'input file if omitted.'))
     subparser.set_defaults(func=_do_fill)
+
+    # The 'uf2-validate' subparser.
+    subparser = subparsers.add_parser(
+        'uf2-validate',
+        aliases=['uf2_validate'],
+        description='Structurally validate and decode a UF2 file.')
+    subparser.add_argument('file', help='UF2 file to validate.')
+    subparser.add_argument(
+        '--family-id',
+        type=_parse_cli_integer,
+        default=None,
+        help='Only print blocks carrying this board family ID (hex or decimal).')
+    subparser.add_argument(
+        '--include-out-of-scope',
+        action='store_true',
+        help='Also list container, non-main-flash, checksum and tag blocks.')
+    subparser.set_defaults(func=_do_uf2_validate)
+
+    # The 'uf2-plan' subparser.
+    subparser = subparsers.add_parser(
+        'uf2-plan',
+        aliases=['uf2_plan'],
+        description='Validate supplier UF2 and board readback, then create '
+                    'an erase-sector JSON list and Intel HEX plan.')
+    subparser.add_argument('update', help='Supplier update UF2 file.')
+    subparser.add_argument('readback', help='Local board readback UF2 file.')
+    subparser.add_argument(
+        'family_id',
+        type=_parse_cli_integer,
+        help='Target board family ID (hex or decimal).')
+    subparser.add_argument(
+        'writable_range',
+        help=('4 KiB-aligned writable range as START:END, for example '
+              '0x08000000:0x09000000.'))
+    subparser.add_argument(
+        'output_directory',
+        help='Delivery directory; it must not already exist.')
+    subparser.add_argument(
+        '--json-name',
+        default='erase_sectors.json',
+        help='Erase-sector JSON file name (default: %(default)s).')
+    subparser.add_argument(
+        '--hex-name',
+        default='program.hex',
+        help='Intel HEX file name (default: %(default)s).')
+    subparser.set_defaults(func=_do_uf2_plan)
 
     args = parser.parse_args()
 
