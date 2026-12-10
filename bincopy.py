@@ -14,8 +14,11 @@ import struct
 import shutil
 import tempfile
 import argparse
+import zlib
+import operator
 from array import array
 from bisect import bisect_left
+from bisect import bisect_right
 from collections import namedtuple
 from io import StringIO
 from io import BytesIO
@@ -3015,6 +3018,772 @@ class BinFile:
             chunk_address += chunk_size
 
         return output + '\n'
+
+
+##############################################################################
+# Read-only view of multi-volume Android sparse v1.0 images.
+#
+# A view is opened over a set of sparse files that all describe the same
+# partition (each starting at logical offset zero).  The image is not
+# loaded into memory; bytes are fetched from the volumes on demand, so
+# arbitrarily large partitions can be inspected with a small, bounded
+# memory footprint.
+##############################################################################
+
+SPARSE_HEADER_MAGIC = 0xed26ff3a
+SPARSE_CHUNK_TYPE_RAW = 0xcac1
+SPARSE_CHUNK_TYPE_FILL = 0xcac2
+SPARSE_CHUNK_TYPE_DONT_CARE = 0xcac3
+SPARSE_CHUNK_TYPE_CRC32 = 0xcac4
+
+_SPARSE_HEADER_SIZE = 28
+_SPARSE_CHUNK_HEADER_SIZE = 12
+_SPARSE_HEADER_STRUCT = struct.Struct('<IHHHHIIII')
+_SPARSE_CHUNK_HEADER_STRUCT = struct.Struct('<HHII')
+_SPARSE_IO_BLOCK_SIZE = 1024 * 1024
+
+_SPARSE_KIND_RAW = 0
+_SPARSE_KIND_FILL = 1
+
+
+class SparseError(Error):
+    """Base class for multi-volume Android sparse image errors."""
+
+    pass
+
+
+class SparseFormatError(SparseError):
+    """A sparse volume is malformed.
+
+    `path` is the offending file and `offset` the file offset of the
+    header or chunk that failed validation.
+    """
+
+    def __init__(self, path, offset, message):
+        self.path = path
+        self.offset = offset
+        super().__init__(f'{path}: file offset {offset}: {message}')
+
+
+class SparseChecksumError(SparseFormatError):
+    """A checksum in a sparse volume does not match its contents.
+
+    `expected` is the checksum stored in the file and `actual` the
+    checksum computed from the data, with DONT_CARE areas counted as
+    zero bytes, as mandated by the Android sparse format.
+    """
+
+    def __init__(self, path, offset, expected, actual, what):
+        self.expected = expected
+        self.actual = actual
+        super().__init__(
+            path,
+            offset,
+            f'{what} checksum mismatch: stored 0x{expected:08x}, '
+            f'computed 0x{actual:08x}')
+
+
+class SparseConflictError(SparseError):
+    """Two volumes provide different bytes for the same logical range.
+
+    `paths` holds the two conflicting volumes and `offset` the first
+    conflicting logical byte offset.
+    """
+
+    def __init__(self, path_a, path_b, offset):
+        self.paths = (path_a, path_b)
+        self.offset = offset
+        super().__init__(
+            f'{path_a} and {path_b} provide different bytes; '
+            f'first conflict at logical offset {offset}')
+
+
+class SparseVolumeMismatchError(SparseError):
+    """Volumes of one partition disagree on block size or logical size."""
+
+    def __init__(self, first_path, other_path,
+                 block_size, total_blocks,
+                 other_block_size, other_total_blocks):
+        self.paths = (first_path, other_path)
+        super().__init__(
+            f'{other_path} declares block size {other_block_size} and '
+            f'{other_total_blocks} blocks, but {first_path} declares '
+            f'block size {block_size} and {total_blocks} blocks')
+
+
+class SparseSegment(namedtuple('SparseSegment', ['offset', 'length', 'data'])):
+    """One piece of a :meth:`SparseImageSet.read` result.
+
+    `offset` and `length` locate the piece within the partition.  `data`
+    holds the covered bytes, or is ``None`` for a hole, a range that no
+    volume provides.
+    """
+
+    __slots__ = ()
+
+
+def _gf2_matrix_times(matrix, vector):
+    result = 0
+    index = 0
+
+    while vector:
+        if vector & 1:
+            result ^= matrix[index]
+        vector >>= 1
+        index += 1
+
+    return result
+
+
+def _gf2_matrix_square(matrix):
+    return [_gf2_matrix_times(matrix, column) for column in matrix]
+
+
+def _sparse_crc32_combine(crc1, crc2, length2):
+    """CRC-32 of the concatenation of two byte strings, given their
+    individual CRC-32 values and the length of the second one.
+
+    Pure Python port of zlib's crc32_combine().
+    """
+
+    if length2 <= 0:
+        return crc1 & 0xffffffff
+
+    # Operator for one zero bit in odd.
+    odd = [0] * 32
+    odd[0] = 0xedb88320
+    row = 1
+
+    for n in range(1, 32):
+        odd[n] = row
+        row <<= 1
+
+    # Operators for two and four zero bits.
+    even = _gf2_matrix_square(odd)
+    odd = _gf2_matrix_square(even)
+
+    crc1 &= 0xffffffff
+    crc2 &= 0xffffffff
+
+    # Apply length2 zero bytes to crc1, then combine with crc2.
+    while True:
+        even = _gf2_matrix_square(odd)
+        if length2 & 1:
+            crc1 = _gf2_matrix_times(even, crc1)
+        length2 >>= 1
+
+        if not length2:
+            break
+
+        odd = _gf2_matrix_square(even)
+        if length2 & 1:
+            crc1 = _gf2_matrix_times(odd, crc1)
+        length2 >>= 1
+
+        if not length2:
+            break
+
+    return crc1 ^ crc2
+
+
+def _sparse_crc32_zeros(length):
+    """CRC-32 of `length` zero bytes, in O(log(length)) time."""
+
+    result = 0
+    base_crc = zlib.crc32(b'\x00')
+    base_length = 1
+
+    while length:
+        if length & 1:
+            result = _sparse_crc32_combine(result, base_crc, base_length)
+        length >>= 1
+        if length:
+            base_crc = _sparse_crc32_combine(base_crc, base_crc, base_length)
+            base_length *= 2
+
+    return result
+
+
+def _sparse_crc32_repeated(pattern, count):
+    """CRC-32 of `pattern` repeated `count` times."""
+
+    result = 0
+    base_crc = zlib.crc32(pattern)
+    base_length = len(pattern)
+
+    while count:
+        if count & 1:
+            result = _sparse_crc32_combine(result, base_crc, base_length)
+        count >>= 1
+        if count:
+            base_crc = _sparse_crc32_combine(base_crc, base_crc, base_length)
+            base_length *= 2
+
+    return result
+
+
+def _sparse_crc32_append_zeros(crc, length):
+    """Advance `crc` as if `length` zero bytes had been hashed."""
+
+    if length == 0:
+        return crc & 0xffffffff
+
+    return _sparse_crc32_combine(crc, _sparse_crc32_zeros(length), length)
+
+
+def _sparse_crc32_append_fill(crc, pattern, length):
+    """Advance `crc` as if the 4-byte fill `pattern`, tiled over `length`
+    bytes, had been hashed.  `length` must be a multiple of four.
+    """
+
+    if length == 0:
+        return crc & 0xffffffff
+
+    return _sparse_crc32_combine(
+        crc, _sparse_crc32_repeated(pattern, length // 4), length)
+
+
+def _sparse_pread_exact(fd, size, offset):
+    """Read exactly `size` bytes at `offset`, or fewer at end of file."""
+
+    chunks = []
+
+    while size > 0:
+        chunk = os.pread(fd, size, offset)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        offset += len(chunk)
+        size -= len(chunk)
+
+    return b''.join(chunks)
+
+
+def _sparse_crc32_file_range(fd, offset, size, crc):
+    while size > 0:
+        chunk = os.pread(fd, min(_SPARSE_IO_BLOCK_SIZE, size), offset)
+        if not chunk:
+            break
+        crc = zlib.crc32(chunk, crc)
+        offset += len(chunk)
+        size -= len(chunk)
+
+    return crc
+
+
+def _sparse_fill_bytes(pattern, offset, size):
+    """`size` bytes of the 4-byte fill `pattern` tiled from absolute
+    offset zero, starting at logical `offset`."""
+
+    phase = offset % 4
+    rotated = pattern[phase:] + pattern[:phase]
+
+    return (rotated * (size // 4 + 1))[:size]
+
+
+def _sparse_first_difference(data_a, data_b):
+    """Index of the first differing byte of two equal-length byte
+    strings known to differ."""
+
+    xor = int.from_bytes(data_a, 'little') ^ int.from_bytes(data_b, 'little')
+
+    return (xor & -xor).bit_length() // 8
+
+
+def _sparse_compare_raw_to_raw(fd_a, offset_a, fd_b, offset_b,
+                               logical_offset, size):
+    """Compare two file ranges.  Return the logical offset of the first
+    differing byte, or None."""
+
+    position = 0
+
+    while position < size:
+        count = min(_SPARSE_IO_BLOCK_SIZE, size - position)
+        data_a = _sparse_pread_exact(fd_a, count, offset_a + position)
+        data_b = _sparse_pread_exact(fd_b, count, offset_b + position)
+
+        if data_a != data_b:
+            return (logical_offset + position
+                    + _sparse_first_difference(data_a, data_b))
+
+        position += count
+
+    return None
+
+
+def _sparse_compare_raw_to_fill(fd, file_offset, pattern,
+                                logical_offset, size):
+    """Compare a file range against a tiled fill pattern.  Return the
+    logical offset of the first differing byte, or None."""
+
+    position = 0
+
+    while position < size:
+        count = min(_SPARSE_IO_BLOCK_SIZE, size - position)
+        data = _sparse_pread_exact(fd, count, file_offset + position)
+        expected = _sparse_fill_bytes(pattern,
+                                      logical_offset + position,
+                                      len(data))
+
+        if data != expected:
+            return (logical_offset + position
+                    + _sparse_first_difference(data, expected))
+
+        position += count
+
+    return None
+
+
+class _SparseVolume:
+
+    __slots__ = ('block_size', 'total_blocks', 'intervals')
+
+    def __init__(self, block_size, total_blocks, intervals):
+        self.block_size = block_size
+        self.total_blocks = total_blocks
+        # Sorted, non-overlapping (start, end, kind, location) tuples
+        # covering the bytes this volume provides.  location is a file
+        # offset for RAW chunks and a 4-byte pattern for FILL chunks.
+        self.intervals = intervals
+
+
+def _parse_sparse_volume(fd, path):
+    """Read and fully validate one Android sparse v1.0 volume.
+
+    Every chunk is checked structurally, all CRC32 chunks are verified
+    and, if the header image checksum is non-zero, the checksum of the
+    whole expanded image (DONT_CARE counted as zero bytes) is verified.
+    """
+
+    file_size = os.fstat(fd).st_size
+
+    header = _sparse_pread_exact(fd, _SPARSE_HEADER_SIZE, 0)
+    if len(header) < _SPARSE_HEADER_SIZE:
+        raise SparseFormatError(path, 0, 'truncated sparse header')
+
+    (magic, major_version, _minor_version,
+     file_header_size, chunk_header_size,
+     block_size, total_blocks, total_chunks,
+     image_checksum) = _SPARSE_HEADER_STRUCT.unpack(header)
+
+    if magic != SPARSE_HEADER_MAGIC:
+        raise SparseFormatError(
+            path, 0,
+            f'bad magic 0x{magic:08x}, expected 0x{SPARSE_HEADER_MAGIC:08x}')
+
+    if major_version != 1:
+        raise SparseFormatError(
+            path, 0, f'unsupported sparse major version {major_version}')
+
+    if file_header_size < _SPARSE_HEADER_SIZE:
+        raise SparseFormatError(
+            path, 0,
+            f'file header size {file_header_size} is smaller than '
+            f'{_SPARSE_HEADER_SIZE}')
+
+    if chunk_header_size < _SPARSE_CHUNK_HEADER_SIZE:
+        raise SparseFormatError(
+            path, 0,
+            f'chunk header size {chunk_header_size} is smaller than '
+            f'{_SPARSE_CHUNK_HEADER_SIZE}')
+
+    if block_size == 0 or block_size % 4 != 0:
+        raise SparseFormatError(
+            path, 0,
+            f'block size {block_size} is not a positive multiple of 4')
+
+    if file_header_size > file_size:
+        raise SparseFormatError(path, 0, 'truncated sparse header')
+
+    crc = 0
+    blocks_seen = 0
+    intervals = []
+    position = file_header_size
+    logical_offset = 0
+
+    for chunk_index in range(total_chunks):
+        chunk_offset = position
+
+        raw_header = _sparse_pread_exact(fd, _SPARSE_CHUNK_HEADER_SIZE,
+                                         chunk_offset)
+        if len(raw_header) < _SPARSE_CHUNK_HEADER_SIZE:
+            raise SparseFormatError(
+                path, chunk_offset,
+                f'truncated header of chunk {chunk_index}')
+
+        (chunk_type, _reserved, chunk_blocks,
+         total_size) = _SPARSE_CHUNK_HEADER_STRUCT.unpack(raw_header)
+
+        if total_size < chunk_header_size:
+            raise SparseFormatError(
+                path, chunk_offset,
+                f'chunk {chunk_index}: total size {total_size} is smaller '
+                f'than the chunk header size {chunk_header_size}')
+
+        if chunk_offset + total_size > file_size:
+            raise SparseFormatError(
+                path, chunk_offset,
+                f'chunk {chunk_index} extends past end of file '
+                f'(truncated)')
+
+        data_offset = chunk_offset + chunk_header_size
+        data_size = chunk_blocks * block_size
+
+        if chunk_type == SPARSE_CHUNK_TYPE_RAW:
+            if total_size != chunk_header_size + data_size:
+                raise SparseFormatError(
+                    path, chunk_offset,
+                    f'RAW chunk {chunk_index}: total size {total_size} is '
+                    f'not the chunk header size plus {data_size} data '
+                    f'bytes')
+            crc = _sparse_crc32_file_range(fd, data_offset, data_size, crc)
+            if data_size:
+                intervals.append((logical_offset,
+                                  logical_offset + data_size,
+                                  _SPARSE_KIND_RAW,
+                                  data_offset))
+        elif chunk_type == SPARSE_CHUNK_TYPE_FILL:
+            if total_size != chunk_header_size + 4:
+                raise SparseFormatError(
+                    path, chunk_offset,
+                    f'FILL chunk {chunk_index}: total size {total_size} '
+                    f'is not the chunk header size plus 4')
+            pattern = _sparse_pread_exact(fd, 4, data_offset)
+            crc = _sparse_crc32_append_fill(crc, pattern, data_size)
+            if data_size:
+                intervals.append((logical_offset,
+                                  logical_offset + data_size,
+                                  _SPARSE_KIND_FILL,
+                                  pattern))
+        elif chunk_type == SPARSE_CHUNK_TYPE_DONT_CARE:
+            if total_size != chunk_header_size:
+                raise SparseFormatError(
+                    path, chunk_offset,
+                    f'DONT_CARE chunk {chunk_index}: total size '
+                    f'{total_size} is not the chunk header size')
+            crc = _sparse_crc32_append_zeros(crc, data_size)
+        elif chunk_type == SPARSE_CHUNK_TYPE_CRC32:
+            if chunk_blocks != 0:
+                raise SparseFormatError(
+                    path, chunk_offset,
+                    f'CRC32 chunk {chunk_index}: block count '
+                    f'{chunk_blocks} is not zero')
+            if total_size != chunk_header_size + 4:
+                raise SparseFormatError(
+                    path, chunk_offset,
+                    f'CRC32 chunk {chunk_index}: total size {total_size} '
+                    f'is not the chunk header size plus 4')
+            (expected_crc,) = struct.unpack(
+                '<I', _sparse_pread_exact(fd, 4, data_offset))
+            if crc != expected_crc:
+                raise SparseChecksumError(
+                    path, chunk_offset, expected_crc, crc,
+                    f'CRC32 chunk {chunk_index}')
+        else:
+            raise SparseFormatError(
+                path, chunk_offset,
+                f'unknown chunk type 0x{chunk_type:04x}')
+
+        blocks_seen += chunk_blocks
+        logical_offset += data_size
+        position = chunk_offset + total_size
+
+    if blocks_seen != total_blocks:
+        raise SparseFormatError(
+            path, 0,
+            f'chunks cover {blocks_seen} blocks, but the header declares '
+            f'{total_blocks}')
+
+    if image_checksum != 0 and crc != image_checksum:
+        raise SparseChecksumError(
+            path, 0, image_checksum, crc, 'image header')
+
+    return _SparseVolume(block_size, total_blocks, intervals)
+
+
+class SparseImageSet:
+    """Read-only view of a partition provided as a set of Android sparse
+    v1.0 image volumes.
+
+    All volumes describe the same partition starting at logical offset
+    zero and must declare the same block size and logical size.  RAW and
+    FILL chunks provide actual bytes, DONT_CARE chunks only advance the
+    logical position.  Bytes skipped by one volume may be provided by
+    another; positions skipped by all volumes remain holes.  Explicit
+    zero bytes are actual data.  Bytes provided by more than one volume
+    must be identical, so the order of `paths` does not affect reads.
+
+    Opening a set validates every volume in full, including regions that
+    are never read afterwards: structure, chunk sizes and counts, CRC32
+    chunks and non-zero header image checksums (each volume's DONT_CARE
+    areas counted as zero bytes), and the consistency of overlapping
+    contents.  On any failure an exception is raised and no partial view
+    is produced; the process may open other sets afterwards.
+
+    The view itself holds no image data; bytes are read from the volumes
+    on demand, keeping memory usage bounded regardless of partition
+    size.  The files must not change while the view is open.
+
+    :param paths: The volumes making up the partition.
+    """
+
+    def __init__(self, paths):
+        if isinstance(paths, (str, bytes, os.PathLike)):
+            raise TypeError(
+                'paths must be an iterable of volume paths, '
+                'not a single path')
+
+        paths = [os.fspath(path) for path in paths]
+
+        if not paths:
+            raise ValueError('at least one sparse volume is required')
+
+        self._paths = []
+        self._fds = []
+        self._intervals = []
+        self._starts = []
+        self._closed = False
+
+        try:
+            volumes = []
+
+            for path in paths:
+                fd = os.open(path, os.O_RDONLY)
+                self._paths.append(path)
+                self._fds.append(fd)
+                volumes.append(_parse_sparse_volume(fd, path))
+
+            block_size = volumes[0].block_size
+            total_blocks = volumes[0].total_blocks
+
+            for path, volume in zip(self._paths[1:], volumes[1:]):
+                if (volume.block_size != block_size
+                        or volume.total_blocks != total_blocks):
+                    raise SparseVolumeMismatchError(
+                        self._paths[0], path,
+                        block_size, total_blocks,
+                        volume.block_size, volume.total_blocks)
+
+            self._block_size = block_size
+            self._logical_size = block_size * total_blocks
+
+            for volume_index, volume in enumerate(volumes):
+                for start, end, kind, location in volume.intervals:
+                    self._add_interval(start, end, kind, volume_index,
+                                       location)
+        except Exception:
+            self._close_fds()
+            raise
+
+    def _close_fds(self):
+        for fd in self._fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._fds = []
+
+    @property
+    def logical_size(self):
+        """Logical size of the partition in bytes."""
+
+        return self._logical_size
+
+    @property
+    def block_size(self):
+        """Logical block size in bytes."""
+
+        return self._block_size
+
+    @property
+    def volumes(self):
+        """Paths of the volumes backing this view, in the order given."""
+
+        return tuple(self._paths)
+
+    def _add_interval(self, start, end, kind, volume_index, location):
+        intervals = self._intervals
+        index = bisect_right(self._starts, start) - 1
+        if index < 0:
+            index = 0
+
+        additions = []
+        position = start
+
+        while index < len(intervals) and intervals[index][0] < end:
+            current = intervals[index]
+            if current[1] <= position:
+                index += 1
+                continue
+            if current[0] > position:
+                additions.append((position, current[0]))
+            overlap_start = max(position, current[0])
+            overlap_end = min(current[1], end)
+            self._check_overlap(kind, volume_index, location, start,
+                                current[2], current[3], current[4],
+                                current[0],
+                                overlap_start, overlap_end)
+            position = overlap_end
+            index += 1
+
+        if position < end:
+            additions.append((position, end))
+
+        for add_start, add_end in additions:
+            if kind == _SPARSE_KIND_RAW:
+                add_location = location + (add_start - start)
+            else:
+                add_location = location
+            entry = (add_start, add_end, kind, volume_index, add_location)
+            insert_at = bisect_left(self._starts, add_start)
+            intervals.insert(insert_at, entry)
+            self._starts.insert(insert_at, add_start)
+
+    def _check_overlap(self, new_kind, new_volume, new_location, new_start,
+                       current_kind, current_volume, current_location,
+                       current_start, overlap_start, overlap_end):
+        conflict_at = None
+
+        if current_kind == _SPARSE_KIND_FILL and new_kind == _SPARSE_KIND_FILL:
+            if current_location != new_location:
+                for k in range(4):
+                    if (current_location[(overlap_start + k) % 4]
+                            != new_location[(overlap_start + k) % 4]):
+                        conflict_at = overlap_start + k
+                        break
+        elif current_kind == _SPARSE_KIND_RAW and new_kind == _SPARSE_KIND_RAW:
+            conflict_at = _sparse_compare_raw_to_raw(
+                self._fds[current_volume],
+                current_location + (overlap_start - current_start),
+                self._fds[new_volume],
+                new_location + (overlap_start - new_start),
+                overlap_start,
+                overlap_end - overlap_start)
+        elif current_kind == _SPARSE_KIND_RAW:
+            conflict_at = _sparse_compare_raw_to_fill(
+                self._fds[current_volume],
+                current_location + (overlap_start - current_start),
+                new_location,
+                overlap_start,
+                overlap_end - overlap_start)
+        else:
+            conflict_at = _sparse_compare_raw_to_fill(
+                self._fds[new_volume],
+                new_location + (overlap_start - new_start),
+                current_location,
+                overlap_start,
+                overlap_end - overlap_start)
+
+        if conflict_at is not None:
+            raise SparseConflictError(self._paths[current_volume],
+                                      self._paths[new_volume],
+                                      conflict_at)
+
+    def read(self, offset, length):
+        """Read `length` bytes starting at logical byte `offset`.
+
+        The range need not be aligned to logical blocks.  Ranges outside
+        the partition are clipped away.  Returns a list of
+        :class:`SparseSegment` tiling the clipped range; segments with
+        ``data`` set to ``None`` are holes.
+        """
+
+        if self._closed:
+            raise ValueError('read on a closed SparseImageSet')
+
+        offset = operator.index(offset)
+        length = operator.index(length)
+
+        if offset < 0 or length < 0:
+            raise ValueError('offset and length must be non-negative')
+
+        if length == 0 or offset >= self._logical_size:
+            return []
+
+        end = min(offset + length, self._logical_size)
+        segments = []
+        position = offset
+        index = bisect_right(self._starts, position) - 1
+        if index < 0:
+            index = 0
+
+        while position < end:
+            if index < len(self._intervals):
+                start, stop, kind, volume, location = self._intervals[index]
+
+                if stop <= position:
+                    index += 1
+                    continue
+
+                if start <= position:
+                    stop = min(stop, end)
+                    if kind == _SPARSE_KIND_FILL:
+                        data = _sparse_fill_bytes(location, position,
+                                                  stop - position)
+                    else:
+                        data = _sparse_pread_exact(
+                            self._fds[volume],
+                            stop - position,
+                            location + (position - start))
+                    segments.append(SparseSegment(position,
+                                                  stop - position,
+                                                  data))
+                    position = stop
+                    continue
+
+                next_start = start
+            else:
+                next_start = end
+
+            stop = min(next_start, end)
+            segments.append(SparseSegment(position, stop - position, None))
+            position = stop
+
+        # Merge adjacent data segments; only hole boundaries remain.
+        merged = []
+
+        for segment in segments:
+            if merged and segment.data is not None \
+                    and merged[-1].data is not None:
+                previous = merged[-1]
+                merged[-1] = SparseSegment(
+                    previous.offset,
+                    previous.length + segment.length,
+                    previous.data + segment.data)
+            else:
+                merged.append(segment)
+
+        return merged
+
+    def close(self):
+        """Close the volumes backing this view."""
+
+        self._close_fds()
+        self._closed = True
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def open_sparse_set(paths):
+    """Open a set of Android sparse v1.0 volumes as one read-only logical
+    image.  See :class:`SparseImageSet` for details."""
+
+    return SparseImageSet(paths)
 
 
 def _do_info(args):

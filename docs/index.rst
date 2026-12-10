@@ -16,3 +16,20 @@ Functions and classes
 
 .. autoclass:: bincopy.BinFile
     :members:
+
+.. autoclass:: bincopy.SparseImageSet
+    :members:
+
+.. autofunction:: bincopy.open_sparse_set
+
+.. autoclass:: bincopy.SparseSegment
+
+.. autoexception:: bincopy.SparseError
+
+.. autoexception:: bincopy.SparseFormatError
+
+.. autoexception:: bincopy.SparseChecksumError
+
+.. autoexception:: bincopy.SparseConflictError
+
+.. autoexception:: bincopy.SparseVolumeMismatchError

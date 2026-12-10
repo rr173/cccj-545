@@ -212,6 +212,36 @@ gaps smaller than given size.
    $ bincopy info filled.s19 | grep byte
        0x00000000 - 0x00000046 (70 bytes)
 
+Inspecting multi-volume Android sparse images
+---------------------------------------------
+
+``SparseImageSet`` opens a set of Android sparse v1.0 files that all
+describe the same partition (each starting at logical offset zero) as
+one read-only view.  Bytes are read from the volumes on demand, so
+arbitrarily large partitions can be inspected with a small memory
+footprint.  Opening validates every volume in full: structure, chunk
+sizes and counts, CRC32 chunks and non-zero header image checksums
+(each volume's DONT_CARE areas counted as zero bytes), and that
+overlapping contents provided by more than one volume are identical.
+
+.. code-block:: pycon
+
+    >>> import bincopy
+    >>> with bincopy.SparseImageSet(['system_a.sparse',
+    ...                              'system_b.sparse']) as image:
+    ...     image.logical_size
+    ...     for segment in image.read(0x100000, 64):
+    ...         segment.offset, segment.length, segment.data
+    ...
+    8589934592
+    (1048576, 32, b'\x00\x01...actual bytes...')
+    (1048608, 32, None)
+
+Each returned segment either carries the covered bytes or is marked as
+a hole (``data`` is ``None``) where no volume provides bytes.  Reads
+may start at any byte offset and have any length; ranges outside the
+partition are clipped.
+
 Contributing
 ============
 
