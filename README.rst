@@ -242,6 +242,52 @@ a hole (``data`` is ``None``) where no volume provides bytes.  Reads
 may start at any byte offset and have any length; ranges outside the
 partition are clipped.
 
+Composing chained BSDIFF40 patches
+----------------------------------
+
+When a device runs version A and a supplier delivers A -> B and
+B -> C BSDIFF40 patches, ``compose_bsdiff_patches()`` writes a single
+standard A -> C patch.  Only the two input patch paths and the byte
+length of the local A image are needed; the first patch declares the
+intermediate B length and the second patch declares the final C length:
+
+.. code-block:: pycon
+
+    >>> import bincopy
+    >>> result = bincopy.compose_bsdiff_patches('a-to-b.bsdiff',
+    ...                                         'b-to-c.bsdiff',
+    ...                                         128 * 1024 * 1024,
+    ...                                         'a-to-c.bsdiff')
+    >>> result.new_size
+    134217728
+
+The result is the output path string, with ``old_size``,
+``middle_size``, ``new_size`` and ``control_record_count`` attributes.
+Applying the composed patch to any A of the given length with a
+standard ``bspatch`` yields exactly the bytes produced by applying both
+input patches in order, including the BSDIFF rule that old image
+positions outside the image read as zero bytes.
+
+Both patches are validated completely before anything is written:
+magic number, signed lengths, section boundaries, that each of the
+three sections is one complete valid bzip2 stream, and every control
+record (non-negative diff and extra lengths, target bounds, and that
+the diff and extra data are consumed exactly).  A malformed patch
+raises a ``BSDiffError`` naming the patch file and the failing section
+or control record, sections the second patch never reads are checked
+too, and no output file is left behind.  The callers' process can
+compose another pair immediately afterwards.
+
+Decompressed payloads are streamed through temporary files rather than
+held in memory, so composing large chained updates keeps the memory
+footprint bounded even when the diff and extra data compress poorly.
+
+The same operation is available on the command line:
+
+.. code-block:: text
+
+    $ bincopy bsdiff-compose a-to-b.bsdiff b-to-c.bsdiff 134217728 a-to-c.bsdiff
+
 Contributing
 ============
 

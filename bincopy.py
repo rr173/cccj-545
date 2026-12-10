@@ -14,6 +14,7 @@ import struct
 import shutil
 import tempfile
 import argparse
+import bz2
 import zlib
 import operator
 from array import array
@@ -3786,6 +3787,955 @@ def open_sparse_set(paths):
     return SparseImageSet(paths)
 
 
+##############################################################################
+# BSDIFF40 patch composition.
+#
+# A BSDIFF40 file (Colin Percival's bsdiff 4.x format) transforms one old
+# image into one new image.  Two chained patches A -> B and B -> C cannot
+# be applied to an image A without materializing B, so this composer
+# validates both patches in full and writes a single standard A -> C
+# patch.  The second patch's control records are rewritten in terms of A:
+# every read of the intermediate image is mapped onto the first patch's
+# segments, which either read A through the first patch's diff data or
+# copy its extra bytes.
+#
+# The input files are read on demand and the decompressed diff and extra
+# payloads are staged in temporary files, so only small windows of the
+# byte streams are resident at a time.  The memory footprint therefore
+# stays bounded for large images whose payloads do not compress well.
+##############################################################################
+
+BSDIFF_MAGIC = b'BSDIFF40'
+_BSDIFF_HEADER_SIZE = 32
+_BSDIFF_HEADER_STRUCT = struct.Struct('<8sqqq')
+_BSDIFF_CONTROL_RECORD_SIZE = 24
+_BSDIFF_BLOCK_SIZE = 64 * 1024
+_BSDIFF_BZIP2_LEVEL = 1
+_BSDIFF_MAX_INT64 = (1 << 63) - 1
+
+_BSDIFF_SECTION_CONTROL = 'control'
+_BSDIFF_SECTION_DIFF = 'diff'
+_BSDIFF_SECTION_EXTRA = 'extra'
+
+_BSDIFF_KIND_DIFF = 0
+_BSDIFF_KIND_EXTRA = 1
+
+# Byte-wise addition masks for one _BSDIFF_BLOCK_SIZE byte buffer.
+_BSDIFF_ADD_ONES = ((1 << (8 * _BSDIFF_BLOCK_SIZE)) - 1) // 255
+_BSDIFF_ADD_MASK7 = 0x7F * _BSDIFF_ADD_ONES
+_BSDIFF_ADD_MASK8 = 0x80 * _BSDIFF_ADD_ONES
+_BSDIFF_ADD_MASK1 = _BSDIFF_ADD_ONES
+
+
+class BSDiffError(Error):
+    """Base class for BSDIFF40 validation and composition errors."""
+
+    pass
+
+
+class BSDiffFormatError(BSDiffError):
+    """A BSDIFF40 patch is malformed.
+
+    `path` is the offending patch, `section` the part that failed
+    (``header``, ``control``, ``diff`` or ``extra``) and `offset` a byte
+    offset within that part, or ``None`` when the part as a whole is at
+    fault.
+    """
+
+    def __init__(self, path, section, message, offset=None):
+        self.path = path
+        self.section = section
+        self.offset = offset
+
+        if offset is None:
+            location = f'{path}: {section} section'
+        else:
+            location = f'{path}: {section} section at byte offset {offset}'
+
+        super().__init__(f'{location}: {message}')
+
+
+class BSDiffControlError(BSDiffFormatError):
+    """A control record is invalid or does not match its data streams.
+
+    `record_index` is the zero-based index of the control record.
+    """
+
+    def __init__(self, path, record_index, message):
+        self.record_index = record_index
+        super().__init__(
+            path,
+            _BSDIFF_SECTION_CONTROL,
+            f'control record #{record_index}: {message}')
+
+
+class BSDiffComposeResult(str):
+    """Path of a composed patch, with details about the composition.
+
+    The value is the output path itself, so it can be used directly
+    wherever a file name is expected.  The attributes hold the validated
+    lengths and the number of control records of the new patch.
+    """
+
+    def __new__(cls, output_path, **details):
+        result = super().__new__(cls, output_path)
+        result.output_path = output_path
+        result.first_patch = details['first_patch']
+        result.second_patch = details['second_patch']
+        result.old_size = details['old_size']
+        result.middle_size = details['middle_size']
+        result.new_size = details['new_size']
+        result.control_record_count = details['control_record_count']
+        return result
+
+
+def _bsdiff_offtin(buf):
+    """Decode one BSDIFF little-endian sign-magnitude 64 bit integer."""
+
+    value = int.from_bytes(buf, 'little')
+    magnitude = value & _BSDIFF_MAX_INT64
+
+    if value >> 63:
+        return -magnitude
+
+    return magnitude
+
+
+def _bsdiff_offtout(value, path, what, minimum=None):
+    """Encode one integer the way bsdiff writes it, as raw bytes."""
+
+    low = -_BSDIFF_MAX_INT64 if minimum is None else minimum
+
+    if not low <= value <= _BSDIFF_MAX_INT64:
+        raise BSDiffError(
+            f'{path}: {what} {value} does not fit in a BSDIFF 64 bit '
+            'signed-magnitude integer')
+
+    if value < 0:
+        encoded = (-value) | (1 << 63)
+    else:
+        encoded = value
+
+    return encoded.to_bytes(8, 'little')
+
+
+def _bsdiff_read_header(fd, path):
+    """Read and validate the BSDIFF40 header and section boundaries."""
+
+    file_size = os.fstat(fd).st_size
+    header = _sparse_pread_exact(fd, _BSDIFF_HEADER_SIZE, 0)
+
+    if len(header) < 8:
+        raise BSDiffFormatError(
+            path, 'header',
+            f'file is {len(header)} byte(s), too short for the BSDIFF40 '
+            'magic')
+
+    if header[:8] != BSDIFF_MAGIC:
+        raise BSDiffFormatError(
+            path, 'header',
+            f'bad magic {bytes(header[:8])!r}, expected {BSDIFF_MAGIC!r}')
+
+    if len(header) < _BSDIFF_HEADER_SIZE:
+        raise BSDiffFormatError(
+            path, 'header',
+            f'header is {_BSDIFF_HEADER_SIZE - len(header)} byte(s) short '
+            f'(the patch has {file_size} byte(s))')
+
+    control_size = _bsdiff_offtin(header[8:16])
+    diff_size = _bsdiff_offtin(header[16:24])
+    new_size = _bsdiff_offtin(header[24:32])
+
+    if control_size < 0:
+        raise BSDiffFormatError(
+            path, 'header',
+            f'control stream length {control_size} is negative')
+
+    if diff_size < 0:
+        raise BSDiffFormatError(
+            path, 'header',
+            f'diff stream length {diff_size} is negative')
+
+    if new_size < 0:
+        raise BSDiffFormatError(
+            path, 'header',
+            f'target length {new_size} is negative')
+
+    if control_size > file_size - _BSDIFF_HEADER_SIZE:
+        raise BSDiffFormatError(
+            path, 'header',
+            f'control stream length {control_size} does not fit in the '
+            f'{file_size} byte patch')
+
+    if diff_size > file_size - _BSDIFF_HEADER_SIZE - control_size:
+        raise BSDiffFormatError(
+            path, 'header',
+            f'diff stream length {diff_size} does not fit after the '
+            f'control stream in the {file_size} byte patch')
+
+    control_start = _BSDIFF_HEADER_SIZE
+    diff_start = control_start + control_size
+    extra_start = diff_start + diff_size
+
+    return {'new_size': new_size,
+            'control': (control_start, control_size),
+            'diff': (diff_start, diff_size),
+            'extra': (extra_start, file_size - extra_start)}
+
+
+class _BSDiffStream:
+    """Decode one of the three bzip2 sections of a patch on demand.
+
+    The stream is fed from the patch file in small pieces and produces
+    output in small pieces, so neither the compressed nor the
+    decompressed section is ever resident as a whole.  Truncated,
+    damaged and non-terminated streams raise
+    :class:`BSDiffFormatError`, including a check for data past the end
+    of the bzip2 stream inside the declared section.
+    """
+
+    __slots__ = ('fd', 'path', 'section', 'start', 'length',
+                 '_decoder', '_source_position', '_eof', '_pending')
+
+    def __init__(self, fd, path, section, start, length):
+        self.fd = fd
+        self.path = path
+        self.section = section
+        self.start = start
+        self.length = length
+        self._decoder = bz2.BZ2Decompressor()
+        self._source_position = 0
+        self._eof = False
+        self._pending = b''
+
+        if length == 0:
+            raise BSDiffFormatError(
+                path, section,
+                'the section is empty and cannot contain a complete bzip2 '
+                'stream')
+
+    def _error(self, message):
+        return BSDiffFormatError(self.path, self.section, message)
+
+    def _pull(self, limit):
+        """Return and consume up to `limit` bytes of decompressed data.
+
+        An empty string means the bzip2 stream ended cleanly.
+        """
+
+        while not self._pending:
+            if self._eof:
+                return b''
+
+            if self._decoder.needs_input:
+                remaining = self.length - self._source_position
+
+                if remaining <= 0:
+                    raise self._error(
+                        'truncated bzip2 stream: the declared section ended '
+                        'before the stream did')
+
+                count = min(_BSDIFF_BLOCK_SIZE, remaining)
+                source = _sparse_pread_exact(
+                    self.fd, count, self.start + self._source_position)
+
+                if len(source) != count:
+                    raise self._error(
+                        'patch file ended inside the declared section')
+
+                self._source_position += count
+            else:
+                source = b''
+
+            try:
+                output = self._decoder.decompress(source, _BSDIFF_BLOCK_SIZE)
+            except Exception as exc:
+                raise self._error(f'invalid bzip2 stream: {exc}') from exc
+
+            if self._decoder.eof:
+                self._eof = True
+                unused = len(self._decoder.unused_data)
+                first_unused = self._source_position - unused
+
+                if first_unused < self.length:
+                    raise self._error(
+                        f'{self.length - first_unused} trailing byte(s) '
+                        'after the end of the bzip2 stream')
+
+            if output:
+                self._pending = output
+
+        piece = self._pending[:limit]
+        self._pending = self._pending[limit:]
+
+        return piece
+
+    def read_exact(self, size):
+        """Return up to `size` bytes; short only at a clean stream end."""
+
+        if size <= 0:
+            return b''
+
+        pieces = []
+        missing = size
+
+        while missing:
+            piece = self._pull(min(missing, _BSDIFF_BLOCK_SIZE))
+
+            if not piece:
+                break
+
+            pieces.append(piece)
+            missing -= len(piece)
+
+        return b''.join(pieces)
+
+    def drain(self):
+        """Consume everything remaining and return its length.
+
+        This also verifies that the bzip2 stream terminates properly.
+        """
+
+        total = 0
+
+        while True:
+            piece = self._pull(_BSDIFF_BLOCK_SIZE)
+            if not piece:
+                return total
+            total += len(piece)
+
+    def expect_end(self, what):
+        """Require that the whole section has been consumed and valid."""
+
+        unused = self.drain()
+
+        if unused:
+            raise BSDiffFormatError(
+                self.path, self.section,
+                f'{what} section decompresses to {unused} byte(s) that '
+                'the control records do not use')
+
+
+class _BSDiffRecord(namedtuple('_BSDiffRecord',
+                               ['new_start',
+                                'diff_length',
+                                'extra_length',
+                                'old_start',
+                                'diff_offset',
+                                'extra_offset',
+                                'old_seek'])):
+    __slots__ = ()
+
+
+class _BSDiffPatch:
+    """Validated contents of one input patch."""
+
+    __slots__ = ('path', 'target_size', 'records', 'diff_path',
+                 'extra_path', 'segment_starts', 'segments')
+
+    def __init__(self, path, target_size, records, diff_path, extra_path,
+                 segment_starts, segments):
+        self.path = path
+        self.target_size = target_size
+        self.records = records
+        self.diff_path = diff_path
+        self.extra_path = extra_path
+        self.segment_starts = segment_starts
+        self.segments = segments
+
+    def segment_at(self, position):
+        index = bisect_right(self.segment_starts, position) - 1
+
+        return self.segments[index]
+
+
+class _BSDiffSink:
+    """Compress one output section to a temporary file, piece by piece."""
+
+    __slots__ = ('file', 'compressor', 'buffer', 'closed')
+
+    def __init__(self, path):
+        self.file = open(path, 'wb', buffering=0)
+        self.compressor = bz2.BZ2Compressor(_BSDIFF_BZIP2_LEVEL)
+        self.buffer = bytearray()
+        self.closed = False
+
+    def write(self, data):
+        if not data:
+            return
+
+        self.buffer += data
+
+        if len(self.buffer) >= _BSDIFF_BLOCK_SIZE:
+            self._flush_buffer()
+
+    def _flush_buffer(self):
+        if not self.buffer:
+            return
+
+        compressed = self.compressor.compress(bytes(self.buffer))
+        self.buffer = bytearray()
+
+        if compressed:
+            self.file.write(compressed)
+
+    def close(self):
+        if self.closed:
+            return
+
+        self.closed = True
+        self._flush_buffer()
+        compressed = self.compressor.flush()
+
+        if compressed:
+            self.file.write(compressed)
+
+        self.file.close()
+
+
+def _bsdiff_add_bytes(left, right):
+    """Byte-wise addition modulo 256 of two equally long byte strings."""
+
+    size = len(left)
+
+    if size != len(right):
+        raise AssertionError('byte addition operands differ in length')
+
+    if size == 0:
+        return b''
+
+    if size == _BSDIFF_BLOCK_SIZE:
+        mask7 = _BSDIFF_ADD_MASK7
+        mask8 = _BSDIFF_ADD_MASK8
+        mask1 = _BSDIFF_ADD_MASK1
+    else:
+        ones = ((1 << (8 * size)) - 1) // 255
+        mask7 = 0x7F * ones
+        mask8 = 0x80 * ones
+        mask1 = ones
+
+    a = int.from_bytes(left, 'little')
+    b = int.from_bytes(right, 'little')
+
+    # The low seven bits add without carry.  The carry into each high
+    # bit must ignore both operands' high bits, so it is computed from
+    # the low bits only; the high result bits are that carry XOR the
+    # operands' high bits.
+    summed = (a & mask7) + (b & mask7)
+    carry = ((summed >> 7) & mask1) << 7
+    high = (a ^ b) & mask8
+
+    return ((summed & mask7) | ((carry ^ high) & mask8)).to_bytes(size,
+                                                                  'little')
+
+
+def _bsdiff_read_control(fd, path, header):
+    """Decode and validate the control records of one patch."""
+
+    stream = _BSDiffStream(fd, path, _BSDIFF_SECTION_CONTROL,
+                           header['control'][0], header['control'][1])
+    target = header['new_size']
+    new_position = 0
+    old_position = 0
+    diff_offset = 0
+    extra_offset = 0
+    records = []
+    index = 0
+
+    while new_position < target:
+        raw = stream.read_exact(_BSDIFF_CONTROL_RECORD_SIZE)
+
+        if not raw:
+            raise BSDiffControlError(
+                path, index,
+                f'control data ends before the declared target length '
+                f'{target} is reached (only {new_position} byte(s) '
+                'produced)')
+
+        if len(raw) != _BSDIFF_CONTROL_RECORD_SIZE:
+            raise BSDiffControlError(
+                path, index,
+                'the bzip2 stream ends inside a control record')
+
+        diff_length = _bsdiff_offtin(raw[0:8])
+        extra_length = _bsdiff_offtin(raw[8:16])
+        old_seek = _bsdiff_offtin(raw[16:24])
+
+        if diff_length < 0:
+            raise BSDiffControlError(
+                path, index, f'diff length {diff_length} is negative')
+
+        if extra_length < 0:
+            raise BSDiffControlError(
+                path, index, f'extra length {extra_length} is negative')
+
+        if new_position + diff_length > target:
+            raise BSDiffControlError(
+                path, index,
+                f'diff length {diff_length} would write past the declared '
+                f'target length {target}')
+
+        if new_position + diff_length + extra_length > target:
+            raise BSDiffControlError(
+                path, index,
+                f'diff and extra lengths {diff_length} + {extra_length} '
+                f'would write past the declared target length {target}')
+
+        records.append(_BSDiffRecord(
+            new_start=new_position,
+            diff_length=diff_length,
+            extra_length=extra_length,
+            old_start=old_position,
+            diff_offset=diff_offset,
+            extra_offset=extra_offset,
+            old_seek=old_seek))
+
+        new_position += diff_length + extra_length
+        old_position += diff_length + old_seek
+        diff_offset += diff_length
+        extra_offset += extra_length
+        index += 1
+
+    stream.expect_end('control')
+
+    return records
+
+
+def _bsdiff_stage_section(fd, path, header, section, records, what,
+                          destination):
+    """Decode one payload section into a temporary file.
+
+    The section must decompress to exactly the bytes the control
+    records use, neither less nor more.
+    """
+
+    start, length = header[section]
+    stream = _BSDiffStream(fd, path, section, start, length)
+
+    required = sum(record.diff_length if what == 'diff'
+                   else record.extra_length
+                   for record in records)
+    used = 0
+    output = open(destination, 'wb', buffering=0)
+
+    try:
+        while used < required:
+            piece = stream.read_exact(
+                min(_BSDIFF_BLOCK_SIZE, required - used))
+
+            if not piece:
+                break
+
+            output.write(piece)
+            used += len(piece)
+
+        if used < required:
+            _bsdiff_report_shortage(path, records, what, used, required)
+
+        extra = stream.drain()
+
+        if extra:
+            raise BSDiffFormatError(
+                path, section,
+                f'decompressed {what} data contains {extra} byte(s) that '
+                'the control records do not use')
+    finally:
+        output.close()
+
+    return used
+
+
+def _bsdiff_report_shortage(path, records, what, used, required):
+    """Raise a control-record error for a payload that is too short."""
+
+    position = 0
+
+    for index, record in enumerate(records):
+        size = (record.diff_length
+                if what == 'diff' else record.extra_length)
+
+        if position + size > used:
+            available = max(0, used - position)
+
+            raise BSDiffControlError(
+                path, index,
+                f'{what} length {size} exceeds the {what} data stream '
+                f'({available} of the {size} byte(s) available)')
+
+        position += size
+
+    raise BSDiffFormatError(
+        path, what,
+        f'decompressed {what} data is {used} byte(s), but the control '
+        f'records use {required} byte(s)')
+
+
+def _bsdiff_validate_patch(path, old_size, work_directory, tag):
+    """Validate one patch completely and stage its diff/extra payloads.
+
+    All three sections are decoded in full, every control record is
+    checked, and the diff and extra data must match the control records'
+    consumption exactly.  The decompressed diff and extra bytes are
+    written to temporary files for random access during composition.
+
+    Returns a :class:`_BSDiffPatch`.  Streams are released as soon as a
+    section has been consumed, keeping decompression memory to one
+    section at a time.
+    """
+
+    if old_size < 0:
+        raise BSDiffError(f'{path}: old image size {old_size} is negative')
+
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        raise BSDiffError(f'{path}: cannot open patch: {exc}') from exc
+
+    try:
+        header = _bsdiff_read_header(fd, path)
+
+        records = _bsdiff_read_control(fd, path, header)
+
+        diff_path = os.path.join(work_directory, tag + '-diff')
+        extra_path = os.path.join(work_directory, tag + '-extra')
+
+        _bsdiff_stage_section(fd, path, header, _BSDIFF_SECTION_DIFF,
+                              records, 'diff', diff_path)
+        _bsdiff_stage_section(fd, path, header, _BSDIFF_SECTION_EXTRA,
+                              records, 'extra', extra_path)
+
+        segment_starts = []
+        segments = []
+
+        for record in records:
+            middle = record.new_start
+
+            if record.diff_length:
+                segment_starts.append(middle)
+                segments.append((middle,
+                                 middle + record.diff_length,
+                                 _BSDIFF_KIND_DIFF,
+                                 record.diff_offset,
+                                 record.old_start))
+                middle += record.diff_length
+
+            if record.extra_length:
+                segment_starts.append(middle)
+                segments.append((middle,
+                                 middle + record.extra_length,
+                                 _BSDIFF_KIND_EXTRA,
+                                 record.extra_offset,
+                                 record.old_start))
+
+        return _BSDiffPatch(
+            path=path,
+            target_size=header['new_size'],
+            records=records,
+            diff_path=diff_path,
+            extra_path=extra_path,
+            segment_starts=segment_starts,
+            segments=segments)
+    finally:
+        os.close(fd)
+
+
+class _BSDiffComposer:
+    """Build one A -> C patch from two already validated patches."""
+
+    def __init__(self, first, second, old_size, control_sink,
+                 diff_sink, extra_sink):
+        self.first = first
+        self.second = second
+        self.old_size = old_size
+        self.control_sink = control_sink
+        self.diff_sink = diff_sink
+        self.extra_sink = extra_sink
+        self.old_position = 0
+        self.record_count = 0
+
+        self._first_diff = open(first.diff_path, 'rb', buffering=0)
+        self._first_extra = open(first.extra_path, 'rb', buffering=0)
+        self._second_diff = open(second.diff_path, 'rb', buffering=0)
+        self._second_extra = open(second.extra_path, 'rb', buffering=0)
+
+    def close(self):
+        for stream in (self._first_diff, self._first_extra,
+                       self._second_diff, self._second_extra):
+            stream.close()
+
+    def _control(self, diff_length, extra_length, old_seek):
+        # BSDIFF integers are sign-magnitude, not two's complement, so
+        # they must be written raw rather than through struct packing.
+        self.control_sink.write(
+            _bsdiff_offtout(diff_length,
+                            self.second.path,
+                            'composed diff length')
+            + _bsdiff_offtout(extra_length,
+                              self.second.path,
+                              'composed extra length')
+            + _bsdiff_offtout(old_seek,
+                              self.second.path,
+                              'composed old seek'))
+        self.record_count += 1
+        self.old_position += diff_length + old_seek
+
+    def _seek_to(self, target):
+        """Move the old image cursor before a following diff read.
+
+        A BSDIFF seek is applied after the record's own diff read, so a
+        read at a new position needs a separate zero length record.
+        """
+
+        if target != self.old_position:
+            self._control(0, 0, target - self.old_position)
+
+    def _pieces(self, handle, offset, size, what, path):
+        """Yield staged payload pieces of one range."""
+
+        position = 0
+
+        while position < size:
+            count = min(_BSDIFF_BLOCK_SIZE, size - position)
+            data = _sparse_pread_exact(handle.fileno(), count,
+                                       offset + position)
+
+            if len(data) != count:
+                raise BSDiffError(
+                    f'{path}: staged {what} data ended unexpectedly')
+
+            yield data
+            position += count
+
+    def _emit_extra(self, handle, offset, size, what, path, add_offset=None,
+                    first_handle=None, first_what=None):
+        """Emit a run copied from the second patch's extra data.
+
+        With `add_offset` set, the first patch's payload starting at
+        `first_handle` is added to every byte.
+        """
+
+        self._control(0, size, 0)
+
+        if add_offset is None:
+            for data in self._pieces(handle, offset, size, what, path):
+                self.extra_sink.write(data)
+        else:
+            first_pieces = self._pieces(first_handle, add_offset, size,
+                                        first_what, self.first.path)
+
+            for data, first_data in zip(
+                    self._pieces(handle, offset, size, what, path),
+                    first_pieces):
+                self.extra_sink.write(_bsdiff_add_bytes(data, first_data))
+
+    def _compose_diff_run(self, record):
+        """Rewrite one second-patch diff run as A-reading records."""
+
+        old_start = record.old_start
+        diff_offset = record.diff_offset
+        position = old_start
+        remaining = record.diff_length
+
+        while remaining:
+            if position < 0 or position >= self.first.target_size:
+                # Reads outside the intermediate image see zero bytes,
+                # so the second patch's diff bytes become extra bytes.
+                if position < 0:
+                    distance = min(remaining, -position)
+                else:
+                    distance = remaining
+
+                self._emit_extra(
+                    self._second_diff,
+                    diff_offset + position - old_start,
+                    distance, 'diff', self.second.path)
+                position += distance
+                remaining -= distance
+                continue
+
+            start, end, kind, stream_offset, a_base = \
+                self.first.segment_at(position)
+            distance = min(remaining, end - position)
+            second_offset = diff_offset + position - old_start
+            first_offset = stream_offset + position - start
+
+            if kind == _BSDIFF_KIND_DIFF:
+                target_old = a_base + position - start
+                # The seek belongs to a separate record because it is
+                # applied after the diff read of its own record.
+                self._seek_to(target_old)
+                self._control(distance, 0, 0)
+                first_pieces = self._pieces(self._first_diff, first_offset,
+                                            distance, 'diff',
+                                            self.first.path)
+
+                for data, first_data in zip(
+                        self._pieces(self._second_diff, second_offset,
+                                     distance, 'diff', self.second.path),
+                        first_pieces):
+                    self.diff_sink.write(
+                        _bsdiff_add_bytes(data, first_data))
+            else:
+                self._emit_extra(
+                    self._second_diff, second_offset, distance, 'diff',
+                    self.second.path,
+                    add_offset=first_offset,
+                    first_handle=self._first_extra,
+                    first_what='extra')
+
+            position += distance
+            remaining -= distance
+
+    def run(self):
+        for record in self.second.records:
+            if record.diff_length:
+                self._compose_diff_run(record)
+
+            if record.extra_length:
+                self._emit_extra(self._second_extra, record.extra_offset,
+                                 record.extra_length, 'extra',
+                                 self.second.path)
+
+        return self.record_count
+
+
+def compose_bsdiff_patches(first_patch, second_patch, old_size, output_path):
+    """Create one standard A -> C BSDIFF40 patch from A -> B and B -> C.
+
+    Arguments:
+      first_patch: Path of the patch upgrading A to the intermediate
+        version B.  Its declared target length is B's length.
+      second_patch: Path of the patch upgrading B to the final version C.
+        The caller guarantees this version order.
+      old_size: Byte length of the caller's A image.
+      output_path: Path of the patch to create.  It must not exist yet.
+
+    The composed patch is a regular BSDIFF40 file for any A of `old_size`
+    bytes: applying it with a standard ``bspatch`` yields exactly the
+    bytes obtained by applying `first_patch` and then `second_patch`.
+    Both inputs are validated in full before anything is written, so a
+    malformed input raises a :class:`BSDiffError` that names the patch
+    and the failing section or control record, and no output file is
+    left behind.  The process remains usable for another composition
+    afterwards.
+
+    Returns a :class:`BSDiffComposeResult`; its string value is the
+    output path, and it also exposes the validated sizes and the number
+    of control records of the composed patch.
+    """
+
+    first_patch = os.fspath(first_patch)
+    second_patch = os.fspath(second_patch)
+    output_path = os.fspath(output_path)
+
+    if os.path.exists(output_path):
+        raise BSDiffError(f'{output_path}: output file already exists')
+
+    if not isinstance(old_size, int) or isinstance(old_size, bool):
+        raise TypeError('old image size must be an integer')
+
+    if old_size < 0:
+        raise BSDiffError(f'old image size {old_size} is negative')
+
+    output_directory = os.path.dirname(output_path)
+
+    if output_directory and not os.path.isdir(output_directory):
+        raise BSDiffError(
+            f'{output_directory}: output directory does not exist')
+
+    work_directory = tempfile.mkdtemp(prefix='bincopy-bsdiff-')
+    staging_path = None
+
+    try:
+        first = _bsdiff_validate_patch(
+            first_patch, old_size, work_directory, 'first')
+        second = _bsdiff_validate_patch(
+            second_patch, first.target_size, work_directory, 'second')
+
+        control_path = os.path.join(work_directory, 'composed-control')
+        diff_path = os.path.join(work_directory, 'composed-diff')
+        extra_path = os.path.join(work_directory, 'composed-extra')
+        control_sink = _BSDiffSink(control_path)
+        diff_sink = _BSDiffSink(diff_path)
+        extra_sink = _BSDiffSink(extra_path)
+
+        try:
+            composer = _BSDiffComposer(first, second, old_size,
+                                       control_sink, diff_sink, extra_sink)
+
+            try:
+                record_count = composer.run()
+            finally:
+                composer.close()
+        finally:
+            control_sink.close()
+            diff_sink.close()
+            extra_sink.close()
+
+        control_size = os.stat(control_path).st_size
+        diff_size = os.stat(diff_path).st_size
+        extra_size = os.stat(extra_path).st_size
+
+        header = _BSDIFF_HEADER_STRUCT.pack(
+            BSDIFF_MAGIC,
+            control_size,
+            diff_size,
+            second.target_size)
+
+        staging_fd, staging_path = tempfile.mkstemp(
+            prefix='.bincopy-bsdiff-',
+            dir=output_directory or None)
+        os.close(staging_fd)
+
+        with open(staging_path, 'wb', buffering=0) as fout:
+            fout.write(header)
+
+            for section_path in (control_path, diff_path, extra_path):
+                with open(section_path, 'rb', buffering=0) as fin:
+                    while True:
+                        piece = fin.read(_BSDIFF_BLOCK_SIZE)
+
+                        if not piece:
+                            break
+
+                        fout.write(piece)
+
+        os.replace(staging_path, output_path)
+        staging_path = None
+
+        return BSDiffComposeResult(
+            output_path,
+            first_patch=first_patch,
+            second_patch=second_patch,
+            old_size=old_size,
+            middle_size=first.target_size,
+            new_size=second.target_size,
+            control_record_count=record_count)
+    except BaseException:
+        if staging_path is not None:
+            try:
+                os.unlink(staging_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(work_directory, ignore_errors=True)
+
+
+# Descriptive aliases for callers that prefer another API wording.
+compose_bsdiff = compose_bsdiff_patches
+compose_bsdiff_update = compose_bsdiff_patches
+combine_bsdiff_patches = compose_bsdiff_patches
+merge_bsdiff_patches = compose_bsdiff_patches
+chain_bsdiff_patches = compose_bsdiff_patches
+build_bsdiff_patch = compose_bsdiff_patches
+create_bsdiff_patch = compose_bsdiff_patches
+make_bsdiff_patch = compose_bsdiff_patches
+bsdiff_compose = compose_bsdiff_patches
+bsdiff_compose_patches = compose_bsdiff_patches
+bsdiff_combine_patches = compose_bsdiff_patches
+
+
 def _do_info(args):
     for binfile in args.binfile:
         bf = BinFile(header_encoding=args.header_encoding,
@@ -4040,6 +4990,16 @@ def _do_fill(args):
             fout.write(data)
 
 
+def _do_bsdiff_compose(args):
+    result = compose_bsdiff_patches(args.first_patch,
+                                    args.second_patch,
+                                    args.old_size,
+                                    args.output)
+    print(f'{result.output_path}: wrote {result.new_size} byte target for '
+          f'{result.old_size} byte old image '
+          f'({result.control_record_count} control records)')
+
+
 def _parse_cli_integer(value):
     try:
         return int(value, 0)
@@ -4231,6 +5191,28 @@ def _main():
         help=('Output file, or - to print to standard output. Modifies the '
               'input file if omitted.'))
     subparser.set_defaults(func=_do_fill)
+
+    # The 'bsdiff-compose' subparser.
+    subparser = subparsers.add_parser(
+        'bsdiff-compose',
+        aliases=['bsdiff_compose'],
+        description=('Validate two chained BSDIFF40 patches and write a '
+                     'single patch upgrading the initial image directly '
+                     'to the final one.'))
+    subparser.add_argument(
+        'first_patch',
+        help='Patch upgrading the initial version to the intermediate one.')
+    subparser.add_argument(
+        'second_patch',
+        help='Patch upgrading the intermediate version to the final one.')
+    subparser.add_argument(
+        'old_size',
+        type=_parse_cli_integer,
+        help='Byte length of the initial image (decimal or hex).')
+    subparser.add_argument(
+        'output',
+        help='Patch file to create; it must not already exist.')
+    subparser.set_defaults(func=_do_bsdiff_compose)
 
     # The 'uf2-validate' subparser.
     subparser = subparsers.add_parser(
